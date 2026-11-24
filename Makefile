@@ -347,6 +347,11 @@ endif
 CACHEPOOL_DEFS += -DLG_PORT_PER_CORE=$(num_lg_ports_per_core)
 CACHEPOOL_DEFS += -DRG_PORT_PER_CORE=$(num_rg_ports_per_core)
 CACHEPOOL_DEFS += -DNOC_PORT_PER_TILE=$(num_noc_ports_per_tile)
+# Inter-group request bursts (fuse vector lanes before the master xbar, split at eject).
+# Only whether RG_BURST_EN is defined matters, so it is only passed for rg_burst_en=1.
+ifeq ($(rg_burst_en),1)
+CACHEPOOL_DEFS += -DRG_BURST_EN
+endif
 CACHEPOOL_DEFS += -DNOC_DEBUG_COUNTERS=$(enable_noc_debug_counters)
 
 # AXI configuration

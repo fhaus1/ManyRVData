@@ -36,8 +36,13 @@ for {set g 0} {$g < $NUM_GROUPS} {incr g} {
         add wave -noupdate -group "${gwp_name}" -group L1NoC -group MstXbar -group tile[${tile}] ${group_wp_path}/gen_noc/gen_mst_t[${tile}]/i_noc_mst_xbar/*
 
         quietly set ch 0
-        while {[llength [find instances -nodu ${group_wp_path}/gen_noc/gen_req_router_t[${tile}]/gen_req_router_n[${ch}]/i_req_router]] > 0} {
-            add wave -noupdate -group "${gwp_name}" -group L1NoC -group ReqRouter -group tile[${tile}] -group ch[${ch}] ${group_wp_path}/gen_noc/gen_req_router_t[${tile}]/gen_req_router_n[${ch}]/i_req_router/*
+        while {[llength [find instances -nodu ${group_wp_path}/gen_noc/gen_rsp_router_t[${tile}]/gen_rsp_router_n[${ch}]/i_rsp_router]] > 0} {
+            # Request routers sit in gen_req_active; in a burst build (RG_BURST_EN) only every
+            # NrSpatzVectorPorts-th channel has one, the others are gen_req_idle.
+            quietly set req_rt ${group_wp_path}/gen_noc/gen_req_router_t[${tile}]/gen_req_router_n[${ch}]/gen_req_active/i_req_router
+            if {[llength [find instances -nodu ${req_rt}]] > 0} {
+                add wave -noupdate -group "${gwp_name}" -group L1NoC -group ReqRouter -group tile[${tile}] -group ch[${ch}] ${req_rt}/*
+            }
             add wave -noupdate -group "${gwp_name}" -group L1NoC -group RspRouter -group tile[${tile}] -group ch[${ch}] ${group_wp_path}/gen_noc/gen_rsp_router_t[${tile}]/gen_rsp_router_n[${ch}]/i_rsp_router/*
             incr ch
         }

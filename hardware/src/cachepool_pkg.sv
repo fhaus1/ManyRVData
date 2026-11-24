@@ -567,6 +567,51 @@ package cachepool_pkg;
     return rg_noc_chan_jr(rg_slot(core_id), int'(port_id));
   endfunction
 
+  // -------------------------------------------------------------------------
+  // Burst extension: fuse the vector lanes of one slot into one wide request
+  // -------------------------------------------------------------------------
+  // Requests only: the NrSpatzVectorPorts vector lanes of a slot are fused into one wide request
+  // in front of the master xbar (cachepool_rg_burst_pack) and split back into the original lane
+  // requests behind the router eject, in front of the slave xbar (cachepool_rg_burst_split).
+  // Responses are never fused: every lane's response returns over the regular narrow response
+  // network. Only stride 1 over a full block of NrSpatzVectorPorts lanes is implemented.
+  // Build switch: define RG_BURST_EN. Only WHETHER it is defined matters, its value is ignored
+  // (-DRG_BURST_EN=0 enables it as well, the struct fields below are `ifdef'd).
+  //
+  // A burst is identified by user.burst_stride alone, there is no separate flag:
+  //   0      : not a burst (single 32b access, as today)
+  //   1..Max : burst, stride in units of narrow (32b) words
+  // Max is one cacheline in words minus one (512b line / 32b = 16 words -> 15). Larger strides
+  // are not worth bursting.
+  //
+  // A burst always uses the lanes of one core: base lane j = 0 (user.port_id == 0), slot r from
+  // core_id as for singles, so it travels on that core's own plane(s). The lane of each data
+  // word follows from its position in the payload (bits 32*k +: 32 = lane k) and the stride;
+  // no lane mask is carried.
+  // The only per-lane information that cannot be derived is the outstanding-load id: lane 0
+  // uses user.req_id, lanes 1..NrSpatzVectorPorts-1 use user.burst_req_id[k-1].
+  localparam bit          RgBurstEn          = `ifdef RG_BURST_EN 1'b1 `else 1'b0 `endif;
+  localparam int unsigned RgBurstWords       = (L1LineWidth / $bits(narrow_data_t) > 1)
+                                             ? (L1LineWidth / $bits(narrow_data_t)) : 2;
+  localparam int unsigned RgBurstMaxStride   = RgBurstWords - 1;
+  localparam int unsigned RgBurstStrideW     = RgBurstEn ? $clog2(RgBurstMaxStride + 1) : 1;
+  localparam int unsigned RgBurstNumExtraIds = (RgBurstEn && NrSpatzVectorPorts > 1)
+                                             ? (NrSpatzVectorPorts - 1) : 1;
+
+  typedef logic [RgBurstStrideW-1:0]                   rg_burst_stride_t;
+  typedef reqid_t   [RgBurstNumExtraIds-1:0]           rg_burst_ids_t;
+
+  function automatic bit rg_is_burst(input rg_burst_stride_t stride);
+    return RgBurstEn && (stride != '0);
+  endfunction
+
+  // Burst build: a request travels on ONE wide channel per slot (the lane-0 channel, n is a
+  // multiple of NrSpatzVectorPorts). The other request channels of each group of
+  // NrSpatzVectorPorts channels carry no traffic and get no router.
+  function automatic bit rg_req_chan_used(input int unsigned n);
+    return !RgBurstEn || ((n % NrSpatzVectorPorts) == 0);
+  endfunction
+
   typedef struct packed {
     logic [CoreIDWidth-1:0]           core_id;
     logic [TileIDWidth-1:0]           tile_id;
@@ -579,6 +624,12 @@ package cachepool_pkg;
     // inter-group requests.  Upper bits (above $clog2(NumTilesPerGroup)) are
     // the linear group index; lower bits are the local tile within the group.
     logic [TileIDWidth-1:0]           dst_tile_id;
+`ifdef RG_BURST_EN
+    // Burst IDs (see RgBurstEn). Zero when not a burst. Echoed unchanged in the response,
+    // so the master side can scatter it back to its lanes.
+    rg_burst_stride_t                 burst_stride;
+    rg_burst_ids_t                    burst_req_id;
+`endif
   } remote_group_user_t;
 
   `REQRSP_TYPEDEF_ALL(remote_group, narrow_addr_t, narrow_data_t, narrow_strb_t, remote_group_user_t)
@@ -618,9 +669,36 @@ package cachepool_pkg;
   } noc_group_hdr_t;
 
   // Inter-group NoC flit types (payload + routing header).
+  // Narrow request flit: ONE 32b lane access. This is what the slave xbar and the tiles see.
   typedef struct packed {
     remote_group_req_chan_t payload;
     noc_group_hdr_t         hdr;
+  } noc_group_nreq_t;
+
+`ifdef RG_BURST_EN
+  // Wide request payload: word k / strb k belong to lane k (bits 32*k +: 32). A single request
+  // (burst_stride == 0) uses word 0 only, its lane is user.port_id.
+  localparam int unsigned RgBurstDataW = NrSpatzVectorPorts * $bits(narrow_data_t);
+  localparam int unsigned RgBurstStrbW = NrSpatzVectorPorts * $bits(narrow_strb_t);
+
+  typedef struct packed {
+    narrow_addr_t            addr;
+    logic                    write;
+    reqrsp_pkg::amo_op_e     amo;
+    logic [RgBurstDataW-1:0] data;
+    logic [RgBurstStrbW-1:0] strb;
+    reqrsp_pkg::size_t       size;
+    remote_group_user_t      user;
+  } noc_group_req_chan_t;
+`else
+  typedef remote_group_req_chan_t noc_group_req_chan_t;
+`endif
+
+  // Request flit on the inter-group mesh (wide in a burst build, narrow otherwise). The
+  // response flit stays narrow in both builds.
+  typedef struct packed {
+    noc_group_req_chan_t payload;
+    noc_group_hdr_t      hdr;
   } noc_group_req_t;
 
   typedef struct packed {

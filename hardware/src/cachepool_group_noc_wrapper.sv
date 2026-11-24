@@ -14,6 +14,249 @@
 `include "common_cells/assertions.svh"
 `include "axi/typedef.svh"
 
+`ifdef RG_BURST_EN
+// ---------------------------------------------------------------------------
+// Request-side burst packer of ONE remote slot (inter-group NoC)
+// ---------------------------------------------------------------------------
+// Takes the NrSpatzVectorPorts vector-lane requests of one slot and presents ONE request per
+// cycle to the master xbar:
+//   - merge: all lanes valid in the same cycle, same kind of access, lane k at addr0 + 4k, addr0
+//     aligned to the block, same core / tile / is_fpu / dst_tile_id, and lane k really is vector
+//     lane k (user.port_id == k). Result: ONE wide request, burst_stride = 1, word k = lane k,
+//     user = user of lane 0, burst_req_id[k-1] = req_id of lane k. All lanes are consumed at once.
+//   - otherwise: the next valid lane (round robin) as a single request: data in word 0, its own
+//     lane stays in user.port_id, burst_stride = 0. Only that lane is consumed.
+// The merge decision depends on which lanes are valid *now*, so it is latched while the output
+// is valid but not accepted (stable payload for the xbar). valid never depends on ready.
+module cachepool_rg_burst_pack
+  import cachepool_pkg::*;
+(
+  input  logic                                            clk_i,
+  input  logic                                            rst_ni,
+  // Lane requests of one slot (index k = vector port k)
+  input  remote_group_req_chan_t [NrSpatzVectorPorts-1:0] req_i,
+  input  logic                   [NrSpatzVectorPorts-1:0] req_valid_i,
+  output logic                   [NrSpatzVectorPorts-1:0] req_ready_o,
+  // Wide request towards the master xbar
+  output noc_group_req_chan_t                             burst_o,
+  output logic                                            burst_valid_o,
+  input  logic                                            burst_ready_i
+);
+
+  localparam int unsigned NumLanes  = NrSpatzVectorPorts;
+  localparam int unsigned DataW     = $bits(narrow_data_t);
+  localparam int unsigned ByteW     = DataW / 8;
+  // The base must be aligned to the burst size (NumLanes words).
+  localparam int unsigned AlignBits = $clog2(NumLanes * ByteW);
+  localparam int unsigned IdxW      = $clog2(NumLanes);
+
+  typedef logic [IdxW-1:0] lane_idx_t;
+
+  // -------------------------------------------------------------------------
+  // Merge condition (full block only: no holes, no partial prefix)
+  // -------------------------------------------------------------------------
+  logic merge_comb;
+
+  always_comb begin
+    merge_comb = (&req_valid_i) && (req_i[0].addr[AlignBits-1:0] == '0);
+    for (int unsigned k = 0; k < NumLanes; k++) begin
+      merge_comb = merge_comb
+                && (req_i[k].amo              == reqrsp_pkg::AMONone)
+                && (req_i[k].write            == req_i[0].write)
+                && (req_i[k].size             == req_i[0].size)
+                && (req_i[k].addr             == req_i[0].addr + narrow_addr_t'(k * ByteW))
+                && (req_i[k].user.core_id     == req_i[0].user.core_id)
+                && (req_i[k].user.tile_id     == req_i[0].user.tile_id)
+                && (req_i[k].user.is_fpu      == req_i[0].user.is_fpu)
+                && (req_i[k].user.dst_tile_id == req_i[0].user.dst_tile_id)
+                // The lane is rebuilt from the position in the burst, it MUST be the real one,
+                // otherwise the response would be routed to the wrong plane / port.
+                && (req_i[k].user.port_id     == portid_t'(k));
+    end
+  end
+
+  // -------------------------------------------------------------------------
+  // Single request: next valid lane, round robin (no starvation of high lanes)
+  // -------------------------------------------------------------------------
+  lane_idx_t rr_q, rr_d;
+  lane_idx_t first_comb, scan_idx;
+
+  always_comb begin
+    first_comb = '0;
+    scan_idx   = '0;
+    for (int unsigned i = NumLanes; i > 0; i--) begin
+      scan_idx = rr_q + lane_idx_t'(i - 1);
+      if (req_valid_i[scan_idx]) first_comb = scan_idx;
+    end
+  end
+
+  // -------------------------------------------------------------------------
+  // Decision, latched while the output is not accepted
+  // -------------------------------------------------------------------------
+  logic      locked_q, locked_d, merge_q, merge_d;
+  lane_idx_t first_q, first_d;
+
+  logic      use_merge;
+  lane_idx_t use_first, base;
+
+  assign use_merge = locked_q ? merge_q : merge_comb;
+  assign use_first = locked_q ? first_q : first_comb;
+  assign base      = use_merge ? lane_idx_t'(0) : use_first;
+
+  logic [NumLanes-1:0] sel_mask;
+
+  always_comb begin
+    sel_mask = '0;
+    if (use_merge) begin
+      sel_mask = '1;
+    end else if (locked_q || (|req_valid_i)) begin
+      sel_mask[use_first] = 1'b1;
+    end
+    // Valid only if every selected lane is (still) valid; a locked selection can lose a lane
+    // when the tile gates its requests during a cache flush.
+    burst_valid_o = (|sel_mask) && ((sel_mask & ~req_valid_i) == '0);
+    req_ready_o   = sel_mask & {NumLanes{burst_valid_o && burst_ready_i}};
+  end
+
+  always_comb begin
+    // Lock only while the output is offered but not accepted. If a locked selection loses a
+    // lane (valid withdrawn), the lock is dropped and the next cycle decides afresh; otherwise a
+    // locked merge would wait forever for a lane that has nothing more to send.
+    locked_d = burst_valid_o && !burst_ready_i;
+    merge_d  = use_merge;
+    first_d  = use_first;
+    rr_d     = rr_q;
+    if (burst_valid_o && burst_ready_i && !use_merge) rr_d = use_first + lane_idx_t'(1);
+  end
+
+  `FF(locked_q, locked_d, 1'b0, clk_i, rst_ni)
+  `FF(merge_q,  merge_d,  1'b0, clk_i, rst_ni)
+  `FF(first_q,  first_d,  '0,   clk_i, rst_ni)
+  `FF(rr_q,     rr_d,     '0,   clk_i, rst_ni)
+
+  // -------------------------------------------------------------------------
+  // Output channel. burst_stride / burst_req_id are always set here, whatever the tile drives.
+  // -------------------------------------------------------------------------
+  always_comb begin
+    burst_o = '0;
+    if (burst_valid_o) begin
+      burst_o.addr                     = req_i[base].addr;
+      burst_o.write                    = req_i[base].write;
+      burst_o.amo                      = req_i[base].amo;
+      burst_o.size                     = req_i[base].size;
+      burst_o.user                     = req_i[base].user;
+      burst_o.user.burst_stride        = rg_burst_stride_t'(use_merge);
+      burst_o.user.burst_req_id        = '0;
+      if (use_merge) begin
+        for (int unsigned k = 0; k < NumLanes; k++) begin
+          burst_o.data[k*DataW +: DataW] = req_i[k].data;
+          burst_o.strb[k*ByteW +: ByteW] = req_i[k].strb;
+          // Lane 0 keeps its id in user.req_id, lanes 1.. travel in burst_req_id.
+          if (k > 0) burst_o.user.burst_req_id[(k > 0) ? k - 1 : 0] = req_i[k].user.req_id;
+        end
+      end else begin
+        burst_o.data[DataW-1:0] = req_i[base].data;
+        burst_o.strb[ByteW-1:0] = req_i[base].strb;
+      end
+    end
+  end
+
+endmodule : cachepool_rg_burst_pack
+
+
+// ---------------------------------------------------------------------------
+// Eject-side burst splitter (inter-group NoC), one per wide request channel
+// ---------------------------------------------------------------------------
+// Turns the wide eject flit back into the narrow lane requests the slave xbar saw before bursts:
+//   burst  (burst_stride != 0): one request on every output lane m = 0..NumLanes-1 with
+//          addr + 4m, word m / strb m, user.port_id = hdr.src_port_id = m,
+//          user.req_id = req_id (m = 0) or burst_req_id[m-1] (m > 0)
+//   single (burst_stride == 0): one request on output lane (port_id % NumLanes), unchanged
+//          (the scalar port, port_id >= NumLanes, shares the output of lane port_id % NumLanes,
+//          exactly like it shared the NoC channel before)
+// burst_stride / burst_req_id are cleared, so everything behind this block is identical to a
+// build without bursts, including the response path. Output lane m feeds slave xbar input
+// (tile, wide channel + m), i.e. the plane its response returns on (rg_noc_chan).
+// The flit is consumed once every wanted lane has accepted it (per-lane done bits).
+module cachepool_rg_burst_split
+  import cachepool_pkg::*;
+(
+  input  logic                                     clk_i,
+  input  logic                                     rst_ni,
+  input  noc_group_req_t                           req_i,
+  input  logic                                     req_valid_i,
+  output logic                                     req_ready_o,
+  output noc_group_nreq_t [NrSpatzVectorPorts-1:0] req_o,
+  output logic            [NrSpatzVectorPorts-1:0] req_valid_o,
+  input  logic            [NrSpatzVectorPorts-1:0] req_ready_i
+);
+
+  localparam int unsigned NumLanes = NrSpatzVectorPorts;
+  localparam int unsigned DataW    = $bits(narrow_data_t);
+  localparam int unsigned ByteW    = DataW / 8;
+  localparam int unsigned IdxW     = $clog2(NumLanes);
+
+  logic                is_burst;
+  logic [IdxW-1:0]     single_lane;
+  logic [NumLanes-1:0] want, fire, done_q, done_d;
+  logic                all_done;
+
+  assign is_burst    = rg_is_burst(req_i.payload.user.burst_stride);
+  assign single_lane = req_i.payload.user.port_id[IdxW-1:0];
+  assign want        = is_burst ? '1 : (NumLanes'(1) << single_lane);
+
+  for (genvar m = 0; m < NumLanes; m++) begin : gen_lane
+    noc_group_nreq_t lane_flit;
+
+    always_comb begin
+      lane_flit                           = '0;
+      lane_flit.hdr                       = req_i.hdr;
+      lane_flit.payload.write             = req_i.payload.write;
+      lane_flit.payload.amo               = req_i.payload.amo;
+      lane_flit.payload.size              = req_i.payload.size;
+      lane_flit.payload.user              = req_i.payload.user;
+      lane_flit.payload.user.burst_stride = '0;
+      lane_flit.payload.user.burst_req_id = '0;
+      if (is_burst) begin
+        lane_flit.hdr.src_port_id         = portid_t'(m);
+        lane_flit.payload.addr            = req_i.payload.addr + narrow_addr_t'(m * ByteW);
+        lane_flit.payload.data            = req_i.payload.data[m*DataW +: DataW];
+        lane_flit.payload.strb            = req_i.payload.strb[m*ByteW +: ByteW];
+        lane_flit.payload.user.port_id    = portid_t'(m);
+        if (m > 0) begin
+          lane_flit.payload.user.req_id   = req_i.payload.user.burst_req_id[(m > 0) ? m - 1 : 0];
+        end
+      end else begin
+        lane_flit.payload.addr            = req_i.payload.addr;
+        lane_flit.payload.data            = req_i.payload.data[DataW-1:0];
+        lane_flit.payload.strb            = req_i.payload.strb[ByteW-1:0];
+      end
+    end
+
+    assign req_o[m]       = lane_flit;
+    assign req_valid_o[m] = req_valid_i && want[m] && !done_q[m];
+    assign fire[m]        = req_valid_o[m] && req_ready_i[m];
+  end
+
+  assign all_done    = &(~want | done_q | fire);
+  assign req_ready_o = req_valid_i && all_done;
+
+  always_comb begin
+    done_d = done_q | fire;
+    if (req_valid_i && all_done) done_d = '0;
+  end
+
+  `FF(done_q, done_d, '0, clk_i, rst_ni)
+
+  `ASSERT(SplitStrideLegal,
+          req_valid_i |-> (req_i.payload.user.burst_stride == '0) ||
+                          (int'(req_i.payload.user.burst_stride) == 1),
+          clk_i, !rst_ni,
+          "cachepool_rg_burst_split: unsupported burst stride")
+
+endmodule : cachepool_rg_burst_split
+`endif
+
 module cachepool_group_noc_wrapper
   import cachepool_pkg::*;
   import floo_pkg::*;
@@ -246,6 +489,12 @@ module cachepool_group_noc_wrapper
     logic           [NumNoCPortsGroup-1:0] eject_req_valid;
     logic           [NumNoCPortsGroup-1:0] eject_req_ready;
 
+    // Narrow (one lane access per entry) request flits that feed the slave xbar. In a non-burst
+    // build they are the eject flits; in a burst build they come out of the burst splitters.
+    noc_group_nreq_t [NumNoCPortsGroup-1:0] slv_in_req;
+    logic            [NumNoCPortsGroup-1:0] slv_in_req_valid;
+    logic            [NumNoCPortsGroup-1:0] slv_in_req_ready;
+
     noc_group_rsp_t [NumNoCPortsGroup-1:0] inject_rsp;
     logic           [NumNoCPortsGroup-1:0] inject_rsp_valid;
     logic           [NumNoCPortsGroup-1:0] inject_rsp_ready;
@@ -255,12 +504,12 @@ module cachepool_group_noc_wrapper
     logic           [NumNoCPortsGroup-1:0] eject_rsp_ready;
 
     // Master xbar output (one concentrated req/rsp channel per tile/channel)
-    remote_group_req_chan_t [NumNoCPortsGroup-1:0] mst_xbar_req;
+    noc_group_req_chan_t    [NumNoCPortsGroup-1:0] mst_xbar_req;
     logic                   [NumNoCPortsGroup-1:0] mst_xbar_req_valid;
     logic                   [NumNoCPortsGroup-1:0] mst_xbar_req_ready;
 
     // Slave xbar signals
-    noc_group_req_t [NumRemoteGroupPortGroup-1:0] slv_xbar_mst_req;
+    noc_group_nreq_t [NumRemoteGroupPortGroup-1:0] slv_xbar_mst_req;
     logic           [NumRemoteGroupPortGroup-1:0] slv_xbar_mst_req_valid;
     logic           [NumRemoteGroupPortGroup-1:0] slv_xbar_mst_req_ready;
     noc_group_rsp_t [NumRemoteGroupPortGroup-1:0] slv_xbar_mst_rsp;
@@ -396,6 +645,149 @@ module cachepool_group_noc_wrapper
         );
       end
 
+`ifdef RG_BURST_EN
+      // -----------------------------------------------------------------------
+      // Burst build: fuse in front of the master xbar, bypass the xbar for responses
+      // -----------------------------------------------------------------------
+      // Requests: the NrSpatzVectorPorts vector lanes of every slot go through
+      // cachepool_rg_burst_pack (one wide request per cycle: all lanes fused if they form a legal
+      // burst, otherwise one single lane). That output and the slot's scalar port(s) are
+      // arbitrated by the master xbar onto the slot's wide NoC channel, the lane-0 channel
+      // rg_noc_chan_jr(r, 0). The other request channels of the tile stay idle.
+      //
+      // Responses are NOT fused. They return per lane over the narrow response network on the
+      // channel of their lane (rg_noc_chan, as without bursts), so they no longer belong to an
+      // output of the (wide) request xbar. Every response is routed straight to the flat port
+      // (rg_flat_port) it was issued from. The slot's scalar port is told apart from lane 0 by
+      // hdr.src_port_id, exactly as before.
+      localparam int unsigned NumWideCh = NumNoCPortsPerTile / NrSpatzVectorPorts;
+      localparam int unsigned WideSelW  = (NumWideCh > 1) ? $clog2(NumWideCh) : 1;
+      localparam int unsigned NumMstInp = RgNumSlots * (1 + NumScalarPerCC);
+
+      noc_group_req_chan_t [NumMstInp-1:0]               burst_inp_req;
+      logic                [NumMstInp-1:0]               burst_inp_valid;
+      logic                [NumMstInp-1:0]               burst_inp_ready;
+      logic                [NumMstInp-1:0][WideSelW-1:0] burst_inp_sel;
+      noc_group_req_chan_t [NumWideCh-1:0]               burst_out_req;
+      logic                [NumWideCh-1:0]               burst_out_valid;
+      logic                [NumWideCh-1:0]               burst_out_ready;
+
+      for (genvar r = 0; r < RgNumSlots; r++) begin : gen_burst_slot
+        localparam int unsigned PBase = r * NrTCDMPortsPerCore;
+        localparam int unsigned IBase = r * (1 + NumScalarPerCC);
+
+        cachepool_rg_burst_pack i_burst_pack (
+          .clk_i,
+          .rst_ni,
+          .req_i         ( mst_slv_req      [PBase +: NrSpatzVectorPorts] ),
+          .req_valid_i   ( mst_slv_req_valid[PBase +: NrSpatzVectorPorts] ),
+          .req_ready_o   ( mst_slv_req_ready[PBase +: NrSpatzVectorPorts] ),
+          .burst_o       ( burst_inp_req    [IBase]                       ),
+          .burst_valid_o ( burst_inp_valid  [IBase]                       ),
+          .burst_ready_i ( burst_inp_ready  [IBase]                       )
+        );
+        assign burst_inp_sel[IBase] = WideSelW'(rg_noc_chan_jr(r, 0) / NrSpatzVectorPorts);
+
+        // Scalar port(s) of the slot: widened to a single (burst_stride = 0) wide request.
+        for (genvar s = 0; s < NumScalarPerCC; s++) begin : gen_scalar
+          localparam int unsigned P = PBase + NrSpatzVectorPorts + s;
+          localparam int unsigned I = IBase + 1 + s;
+          noc_group_req_chan_t scalar_chan;
+
+          always_comb begin
+            scalar_chan                           = '0;
+            scalar_chan.addr                      = mst_slv_req[P].addr;
+            scalar_chan.write                     = mst_slv_req[P].write;
+            scalar_chan.amo                       = mst_slv_req[P].amo;
+            scalar_chan.data[$bits(narrow_data_t)-1:0] = mst_slv_req[P].data;
+            scalar_chan.strb[$bits(narrow_strb_t)-1:0] = mst_slv_req[P].strb;
+            scalar_chan.size                      = mst_slv_req[P].size;
+            scalar_chan.user                      = mst_slv_req[P].user;
+            scalar_chan.user.burst_stride         = '0;
+            scalar_chan.user.burst_req_id         = '0;
+          end
+
+          assign burst_inp_req  [I]   = scalar_chan;
+          assign burst_inp_valid[I]   = mst_slv_req_valid[P];
+          assign mst_slv_req_ready[P] = burst_inp_ready[I];
+          assign burst_inp_sel  [I]   = WideSelW'(rg_noc_chan_jr(r, 0) / NrSpatzVectorPorts);
+        end
+      end
+
+      // Request-only use of reqrsp_xbar: its response side is not used (tied off).
+      reqrsp_xbar #(
+        .NumInp          ( NumMstInp               ),
+        .NumOut          ( NumWideCh               ),
+        .tcdm_req_chan_t ( noc_group_req_chan_t    ),
+        .tcdm_rsp_chan_t ( remote_group_rsp_chan_t )
+      ) i_noc_mst_xbar (
+        .clk_i,
+        .rst_ni,
+        .slv_req_i       ( burst_inp_req   ),
+        .slv_rr_i        ( '0              ),
+        .slv_req_valid_i ( burst_inp_valid ),
+        .slv_req_ready_o ( burst_inp_ready ),
+        .slv_rsp_o       (                 ),
+        .slv_rsp_valid_o (                 ),
+        .slv_rsp_ready_i ( '1              ),
+        .slv_sel_i       ( burst_inp_sel   ),
+        .slv_selected_o  (                 ),
+        .mst_req_o       ( burst_out_req   ),
+        .mst_req_valid_o ( burst_out_valid ),
+        .mst_req_ready_i ( burst_out_ready ),
+        .mst_rsp_i       ( '0              ),
+        .mst_rr_i        ( '0              ),
+        .mst_rsp_valid_i ( '0              ),
+        .mst_rsp_ready_o (                 ),
+        .mst_sel_i       ( '0              )
+      );
+
+      // Wide channels -> NoC channel n = g * NrSpatzVectorPorts; the rest of the group is idle.
+      for (genvar g = 0; g < NumWideCh; g++) begin : gen_wide_ch
+        localparam int unsigned wide_port = t * NumNoCPortsPerTile + g * NrSpatzVectorPorts;
+        assign mst_xbar_req      [wide_port] = burst_out_req  [g];
+        assign mst_xbar_req_valid[wide_port] = burst_out_valid[g];
+        assign burst_out_ready[g]            = mst_xbar_req_ready[wide_port];
+        for (genvar m = 1; m < NrSpatzVectorPorts; m++) begin : gen_idle_ch
+          assign mst_xbar_req      [wide_port + m] = '0;
+          assign mst_xbar_req_valid[wide_port + m] = 1'b0;
+        end
+      end
+
+      // Response demux: response on channel n goes to flat port mst_xbar_mst_sel[n]
+      // (= rg_flat_port(core_id, hdr.src_port_id), see gen_mst_eject_n). Port p is only ever
+      // reached from the channel rg_noc_chan of that port, so no arbitration is needed.
+      for (genvar p = 0; p < NumRemoteGroupPortTile; p++) begin : gen_burst_rsp_p
+        logic [NumNoCPortsPerTile-1:0] hit;
+        remote_group_rsp_chan_t        rsp_mux;
+
+        for (genvar n = 0; n < NumNoCPortsPerTile; n++) begin : gen_hit
+          assign hit[n] = eject_rsp_valid[t*NumNoCPortsPerTile+n]
+                          && (int'(mst_xbar_mst_sel[n]) == p);
+        end
+
+        always_comb begin
+          rsp_mux = '0;
+          for (int unsigned n = 0; n < NumNoCPortsPerTile; n++) begin
+            if (hit[n]) rsp_mux = eject_rsp_payload[n];
+          end
+        end
+
+        assign mst_slv_rsp      [p] = rsp_mux;
+        assign mst_slv_rsp_valid[p] = |hit;
+
+        `ASSERT(BurstRspOneHot, $onehot0(hit), clk_i, !rst_ni,
+                "cachepool_group_noc_wrapper: two response channels target the same port")
+      end
+
+      for (genvar n = 0; n < NumNoCPortsPerTile; n++) begin : gen_burst_rsp_rdy
+        // Bounds guard: while no response is ejected the select is derived from a zero/stale
+        // payload and may point past the last port (X in simulation).
+        assign eject_rsp_ready[t*NumNoCPortsPerTile+n] =
+          (int'(mst_xbar_mst_sel[n]) < NumRemoteGroupPortTile) ? mst_slv_rsp_ready[mst_xbar_mst_sel[n]]
+                                                                : 1'b0;
+      end
+`else
       reqrsp_xbar #(
         .NumInp          ( NumRemoteGroupPortTile   ),
         .NumOut          ( NumNoCPortsPerTile       ),
@@ -422,6 +814,7 @@ module cachepool_group_noc_wrapper
         .mst_rsp_ready_o ( eject_rsp_ready   [t*NumNoCPortsPerTile+:NumNoCPortsPerTile] ),
         .mst_sel_i       ( mst_xbar_mst_sel                           )
       );
+`endif
 
       for (genvar n = 0; n < NumNoCPortsPerTile; n++) begin : gen_pack_n
         localparam int unsigned noc_port = t * NumNoCPortsPerTile + n;
@@ -452,6 +845,18 @@ module cachepool_group_noc_wrapper
         assign packed_req_valid[noc_port]               = mst_xbar_req_valid[noc_port];
         assign mst_xbar_req_ready[noc_port]             = packed_req_ready[noc_port];
 
+`ifdef RG_BURST_EN
+        // A burst must be a legal one: stride 1 (the only one implemented), base lane 0
+        // (never the scalar port).
+        `ASSERT(BurstStrideLegal,
+                packed_req_valid[noc_port] |->
+                  (mst_xbar_req[noc_port].user.burst_stride == '0) ||
+                  (int'(mst_xbar_req[noc_port].user.burst_stride) == 1 &&
+                   mst_xbar_req[noc_port].user.port_id == '0),
+                clk_i, !rst_ni,
+                "cachepool_group_noc_wrapper: illegal burst stride/base lane on inter-group request")
+`endif
+
       end
 
     end : gen_mst_t
@@ -463,6 +868,7 @@ module cachepool_group_noc_wrapper
     for (genvar t = 0; t < NumTilesPerGroup; t++) begin : gen_req_router_t
       for (genvar n = 0; n < NumNoCPortsPerTile; n++) begin : gen_req_router_n
         localparam int unsigned noc_port = t * NumNoCPortsPerTile + n;
+        if (rg_req_chan_used(n)) begin : gen_req_active
         floo_router #(
           .NumRoutes       ( 5                    ),
           .NumVirtChannels ( 1                    ),
@@ -498,6 +904,16 @@ module cachepool_group_noc_wrapper
           .offload_req_o  (                                 ),
           .offload_rsp_i  ( '0                              )
         );
+        end else begin : gen_req_idle
+          // Burst build: this channel carries no request flit (see rg_req_chan_used).
+          assign req_mesh_out      [t][n]     = '0;
+          assign req_mesh_out_valid[t][n]     = '0;
+          assign req_mesh_in_ready [t][n]     = '0;
+          assign packed_req_ready  [noc_port] = 1'b0;
+          assign eject_req         [noc_port] = '0;
+          assign eject_req_valid   [noc_port] = 1'b0;
+          assign eject_req_ready   [noc_port] = 1'b0;
+        end
       end
     end
 
@@ -554,12 +970,46 @@ module cachepool_group_noc_wrapper
       // Destination tile from the address (untouched routing bits), entry port (slot, lane) from IDs.
       logic [NocAddrTileWidth-1:0] dst_tile;
       assign dst_tile = (NumTilesPerGroup == 1) ? '0
-        : eject_req[noc_port].payload.addr[(dynamic_offset_q + NocCacheBankBits) +: NocAddrTileWidth];
+        : slv_in_req[noc_port].payload.addr[(dynamic_offset_q + NocCacheBankBits) +: NocAddrTileWidth];
       assign slv_xbar_slv_sel[noc_port] = SlvXbarSelW'(
           int'(dst_tile) * NumRemoteGroupPortTile
-        + rg_flat_port(eject_req[noc_port].payload.user.core_id,
-                       eject_req[noc_port].hdr.src_port_id));
+        + rg_flat_port(slv_in_req[noc_port].payload.user.core_id,
+                       slv_in_req[noc_port].hdr.src_port_id));
     end
+
+    // -----------------------------------------------------------------------
+    // Narrow feed of the slave xbar (slv_in_*)
+    // -----------------------------------------------------------------------
+`ifdef RG_BURST_EN
+`ifndef TARGET_SYNTHESIS
+    // Wide channels sit at n % NrSpatzVectorPorts == 0 and own the NrSpatzVectorPorts narrow
+    // lane channels n .. n+NrSpatzVectorPorts-1 (= slave xbar inputs, = response planes).
+    initial assert ((NrSpatzVectorPorts >= 2)
+                    && ((NrSpatzVectorPorts & (NrSpatzVectorPorts - 1)) == 0)
+                    && ((NumNoCPortsPerTile % NrSpatzVectorPorts) == 0))
+      else $fatal(1, "cachepool_group_noc_wrapper: RG_BURST_EN needs a power-of-two NrSpatzVectorPorts >= 2 and NumNoCPortsPerTile as a multiple of it.");
+`endif
+    for (genvar t = 0; t < NumTilesPerGroup; t++) begin : gen_split_t
+      for (genvar g = 0; g < NumNoCPortsPerTile / NrSpatzVectorPorts; g++) begin : gen_split_g
+        localparam int unsigned WPort = t * NumNoCPortsPerTile + g * NrSpatzVectorPorts;
+
+        cachepool_rg_burst_split i_burst_split (
+          .clk_i,
+          .rst_ni,
+          .req_i       ( eject_req       [WPort]                       ),
+          .req_valid_i ( eject_req_valid [WPort]                       ),
+          .req_ready_o ( eject_req_ready [WPort]                       ),
+          .req_o       ( slv_in_req      [WPort +: NrSpatzVectorPorts] ),
+          .req_valid_o ( slv_in_req_valid[WPort +: NrSpatzVectorPorts] ),
+          .req_ready_i ( slv_in_req_ready[WPort +: NrSpatzVectorPorts] )
+        );
+      end
+    end
+`else
+    assign slv_in_req       = eject_req;
+    assign slv_in_req_valid = eject_req_valid;
+    assign eject_req_ready  = slv_in_req_ready;
+`endif
 
     assign inject_rsp             = slv_xbar_slv_rsp;
     assign inject_rsp_valid       = slv_xbar_slv_rsp_valid;
@@ -572,15 +1022,15 @@ module cachepool_group_noc_wrapper
     reqrsp_xbar #(
       .NumInp          ( NumNoCPortsGroup       ),
       .NumOut          ( NumRemoteGroupPortGroup),
-      .tcdm_req_chan_t ( noc_group_req_t        ),
+      .tcdm_req_chan_t ( noc_group_nreq_t       ),
       .tcdm_rsp_chan_t ( noc_group_rsp_t        )
     ) i_noc_slv_xbar (
       .clk_i,
       .rst_ni,
-      .slv_req_i       ( eject_req              ),
+      .slv_req_i       ( slv_in_req             ),
       .slv_rr_i        ( '0                     ),
-      .slv_req_valid_i ( eject_req_valid        ),
-      .slv_req_ready_o ( eject_req_ready        ),
+      .slv_req_valid_i ( slv_in_req_valid       ),
+      .slv_req_ready_o ( slv_in_req_ready       ),
       .slv_rsp_o       ( slv_xbar_slv_rsp       ),
       .slv_rsp_valid_o ( slv_xbar_slv_rsp_valid ),
       .slv_rsp_ready_i ( slv_xbar_slv_rsp_ready ),
