@@ -161,6 +161,93 @@ module cachepool_rg_burst_pack
     end
   end
 
+  // -------------------------------------------------------------------------
+  // Debug statistics (simulation only, NOC_DEBUG_COUNTERS != 0)
+  // -------------------------------------------------------------------------
+  // Printed by the wrapper (gen_burst_slot), together with the scalar port of the slot.
+  //   stat_fire_lanes[k-1]   : accepted outputs that carried k lanes (k = 1: single, NumLanes: full)
+  //   stat_single_valid[k-1] : accepted singles while k lanes were valid (k > 1: lanes were waiting
+  //                            but did not merge)
+  //   stat_nm_*              : singles accepted while ALL lanes were valid, by reason the merge
+  //                            failed. The reasons are not exclusive (one single can count in several).
+  //     locked   : merge possible now, but a single was already latched (lane skew)
+  //     misalign : lane 0 address not aligned to the burst size
+  //     noncontig: lane k not at addr0 + 4k
+  //     amo      : an atomic in the block
+  //     rwsize   : mixed read/write or access size
+  //     user     : core / tile / is_fpu / dst_tile_id differ
+  //     portid   : lane k does not carry port_id k
+  //   stat_stall             : cycles offered to the master xbar but not accepted
+`ifndef TARGET_SYNTHESIS
+`ifdef NOC_DEBUG_COUNTERS
+  if (`NOC_DEBUG_COUNTERS != 0) begin : gen_dbg
+    logic [63:0] stat_fire_lanes   [NumLanes];
+    logic [63:0] stat_single_valid [NumLanes];
+    logic [63:0] stat_nm_locked, stat_nm_misalign, stat_nm_noncontig, stat_nm_amo;
+    logic [63:0] stat_nm_rwsize, stat_nm_user, stat_nm_portid;
+    logic [63:0] stat_stall;
+
+    logic fire, all_valid;
+    logic r_misalign, r_noncontig, r_amo, r_rwsize, r_user, r_portid;
+
+    assign fire      = burst_valid_o && burst_ready_i;
+    assign all_valid = &req_valid_i;
+
+    always_comb begin
+      r_misalign  = (req_i[0].addr[AlignBits-1:0] != '0);
+      r_noncontig = 1'b0;
+      r_amo       = 1'b0;
+      r_rwsize    = 1'b0;
+      r_user      = 1'b0;
+      r_portid    = 1'b0;
+      for (int unsigned k = 0; k < NumLanes; k++) begin
+        r_noncontig |= (req_i[k].addr != req_i[0].addr + narrow_addr_t'(k * ByteW));
+        r_amo       |= (req_i[k].amo != reqrsp_pkg::AMONone);
+        r_rwsize    |= (req_i[k].write != req_i[0].write) || (req_i[k].size != req_i[0].size);
+        r_user      |= (req_i[k].user.core_id     != req_i[0].user.core_id)
+                    || (req_i[k].user.tile_id     != req_i[0].user.tile_id)
+                    || (req_i[k].user.is_fpu      != req_i[0].user.is_fpu)
+                    || (req_i[k].user.dst_tile_id != req_i[0].user.dst_tile_id);
+        r_portid    |= (req_i[k].user.port_id != portid_t'(k));
+      end
+    end
+
+    always_ff @(posedge clk_i or negedge rst_ni) begin
+      if (!rst_ni) begin
+        stat_fire_lanes   <= '{default: '0};
+        stat_single_valid <= '{default: '0};
+        stat_nm_locked    <= '0;
+        stat_nm_misalign  <= '0;
+        stat_nm_noncontig <= '0;
+        stat_nm_amo       <= '0;
+        stat_nm_rwsize    <= '0;
+        stat_nm_user      <= '0;
+        stat_nm_portid    <= '0;
+        stat_stall        <= '0;
+      end else begin
+        if (burst_valid_o && !burst_ready_i) stat_stall <= stat_stall + 64'd1;
+        if (fire) begin
+          stat_fire_lanes[$countones(sel_mask) - 1] <= stat_fire_lanes[$countones(sel_mask) - 1] + 64'd1;
+          if (!use_merge) begin
+            stat_single_valid[$countones(req_valid_i) - 1] <=
+              stat_single_valid[$countones(req_valid_i) - 1] + 64'd1;
+            if (all_valid) begin
+              if (merge_comb)  stat_nm_locked    <= stat_nm_locked    + 64'd1;
+              if (r_misalign)  stat_nm_misalign  <= stat_nm_misalign  + 64'd1;
+              if (r_noncontig) stat_nm_noncontig <= stat_nm_noncontig + 64'd1;
+              if (r_amo)       stat_nm_amo       <= stat_nm_amo       + 64'd1;
+              if (r_rwsize)    stat_nm_rwsize    <= stat_nm_rwsize    + 64'd1;
+              if (r_user)      stat_nm_user      <= stat_nm_user      + 64'd1;
+              if (r_portid)    stat_nm_portid    <= stat_nm_portid    + 64'd1;
+            end
+          end
+        end
+      end
+    end
+  end
+`endif
+`endif
+
 endmodule : cachepool_rg_burst_pack
 
 
@@ -712,6 +799,57 @@ module cachepool_group_noc_wrapper
           assign mst_slv_req_ready[P] = burst_inp_ready[I];
           assign burst_inp_sel  [I]   = WideSelW'(rg_noc_chan_jr(r, 0) / NrSpatzVectorPorts);
         end
+
+        // Debug statistics of the slot (simulation only): lane statistics come from the packer,
+        // the scalar (Snitch) port bypasses it and is counted here.
+        //   scalar fire   : scalar requests accepted on the slot's wide channel
+        //   scalar block  : of those, accepted while the packer output was waiting (the scalar
+        //                   took the wide channel from the vector lanes)
+`ifndef TARGET_SYNTHESIS
+`ifdef NOC_DEBUG_COUNTERS
+        if (`NOC_DEBUG_COUNTERS != 0) begin : gen_dbg
+          logic [63:0] stat_scalar_fire, stat_scalar_block;
+
+          always_ff @(posedge clk_i or negedge rst_ni) begin
+            if (!rst_ni) begin
+              stat_scalar_fire  <= '0;
+              stat_scalar_block <= '0;
+            end else begin
+              for (int unsigned s = 0; s < NumScalarPerCC; s++) begin
+                if (burst_inp_valid[IBase + 1 + s] && burst_inp_ready[IBase + 1 + s]) begin
+                  stat_scalar_fire <= stat_scalar_fire + 64'd1;
+                  if (burst_inp_valid[IBase] && !burst_inp_ready[IBase])
+                    stat_scalar_block <= stat_scalar_block + 64'd1;
+                end
+              end
+            end
+          end
+
+          final begin
+            automatic string fires = "", waits = "";
+            automatic logic [63:0] lane_total = '0;
+            for (int unsigned k = 0; k < NrSpatzVectorPorts; k++) begin
+              fires = {fires, $sformatf(" %0d=%0d", k + 1, i_burst_pack.gen_dbg.stat_fire_lanes[k])};
+              waits = {waits, $sformatf(" %0d=%0d", k + 1, i_burst_pack.gen_dbg.stat_single_valid[k])};
+              lane_total += (k + 1) * i_burst_pack.gen_dbg.stat_fire_lanes[k];
+            end
+            if (lane_total != 0 || stat_scalar_fire != 0) begin
+              $display("[RG_BURST %m] lanes_per_req:%s | lane_singles_by_valid_lanes:%s | all_valid_not_merged: locked=%0d misalign=%0d noncontig=%0d amo=%0d rwsize=%0d user=%0d portid=%0d | lane_reqs=%0d merged_lane_pct=%0.1f stall=%0d | scalar: fire=%0d block=%0d",
+                fires, waits,
+                i_burst_pack.gen_dbg.stat_nm_locked,   i_burst_pack.gen_dbg.stat_nm_misalign,
+                i_burst_pack.gen_dbg.stat_nm_noncontig, i_burst_pack.gen_dbg.stat_nm_amo,
+                i_burst_pack.gen_dbg.stat_nm_rwsize,   i_burst_pack.gen_dbg.stat_nm_user,
+                i_burst_pack.gen_dbg.stat_nm_portid,
+                lane_total,
+                (lane_total != 0) ? 100.0 * real'(lane_total - i_burst_pack.gen_dbg.stat_fire_lanes[0])
+                                          / real'(lane_total) : 0.0,
+                i_burst_pack.gen_dbg.stat_stall,
+                stat_scalar_fire, stat_scalar_block);
+            end
+          end
+        end
+`endif
+`endif
       end
 
       // Request-only use of reqrsp_xbar: its response side is not used (tied off).

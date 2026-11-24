@@ -352,6 +352,8 @@ CACHEPOOL_DEFS += -DNOC_PORT_PER_TILE=$(num_noc_ports_per_tile)
 ifeq ($(rg_burst_en),1)
 CACHEPOOL_DEFS += -DRG_BURST_EN
 endif
+# NoC debug counters (simulation only). Always passed with a value (0 = off), the RTL checks it.
+enable_noc_debug_counters ?= 0
 CACHEPOOL_DEFS += -DNOC_DEBUG_COUNTERS=$(enable_noc_debug_counters)
 
 # AXI configuration
