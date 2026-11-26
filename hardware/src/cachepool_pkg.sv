@@ -574,35 +574,31 @@ package cachepool_pkg;
   // in front of the master xbar (cachepool_rg_burst_pack) and split back into the original lane
   // requests behind the router eject, in front of the slave xbar (cachepool_rg_burst_split).
   // Responses are never fused: every lane's response returns over the regular narrow response
-  // network. Only stride 1 over a full block of NrSpatzVectorPorts lanes is implemented.
+  // network.
   // Build switch: define RG_BURST_EN. Only WHETHER it is defined matters, its value is ignored
   // (-DRG_BURST_EN=0 enables it as well, the struct fields below are `ifdef'd).
   //
-  // A burst is identified by user.burst_stride alone, there is no separate flag:
-  //   0      : not a burst (single 32b access, as today)
-  //   1..Max : burst, stride in units of narrow (32b) words
-  // Max is one cacheline in words minus one (512b line / 32b = 16 words -> 15). Larger strides
-  // are not worth bursting.
+  // The wide payload is one NrSpatzVectorPorts-word aligned block (128b for 4 lanes of 32b).
+  // Word k of the block belongs to vector lane k. A burst is identified by user.burst_mask:
+  //   0      : not a burst (single 32b access, as today: data in word 0, lane in port_id)
+  //   != 0   : burst, bit k set = lane k accesses word k of the block at addr (aligned to the
+  //            block). Any subset of lanes is possible, holes included (e.g. 4'b1011, 4'b1001).
   //
-  // A burst always uses the lanes of one core: base lane j = 0 (user.port_id == 0), slot r from
-  // core_id as for singles, so it travels on that core's own plane(s). The lane of each data
-  // word follows from its position in the payload (bits 32*k +: 32 = lane k) and the stride;
-  // no lane mask is carried.
-  // The only per-lane information that cannot be derived is the outstanding-load id: lane 0
-  // uses user.req_id, lanes 1..NrSpatzVectorPorts-1 use user.burst_req_id[k-1].
+  // A burst always uses the lanes of one core, slot r from core_id as for singles, and travels
+  // with user.port_id = 0 on that core's own (lane-0) channel. The lane of each data word follows
+  // from its position in the payload (bits 32*k +: 32 = lane k).
+  // The only other per-lane information is the outstanding-load id: lane 0 uses user.req_id,
+  // lanes 1..NrSpatzVectorPorts-1 use user.burst_req_id[k-1] (ids of masked-off lanes are 0).
   localparam bit          RgBurstEn          = `ifdef RG_BURST_EN 1'b1 `else 1'b0 `endif;
-  localparam int unsigned RgBurstWords       = (L1LineWidth / $bits(narrow_data_t) > 1)
-                                             ? (L1LineWidth / $bits(narrow_data_t)) : 2;
-  localparam int unsigned RgBurstMaxStride   = RgBurstWords - 1;
-  localparam int unsigned RgBurstStrideW     = RgBurstEn ? $clog2(RgBurstMaxStride + 1) : 1;
+  localparam int unsigned RgBurstMaskW       = RgBurstEn ? NrSpatzVectorPorts : 1;
   localparam int unsigned RgBurstNumExtraIds = (RgBurstEn && NrSpatzVectorPorts > 1)
                                              ? (NrSpatzVectorPorts - 1) : 1;
 
-  typedef logic [RgBurstStrideW-1:0]                   rg_burst_stride_t;
-  typedef reqid_t   [RgBurstNumExtraIds-1:0]           rg_burst_ids_t;
+  typedef logic   [RgBurstMaskW-1:0]                   rg_burst_mask_t;
+  typedef reqid_t [RgBurstNumExtraIds-1:0]             rg_burst_ids_t;
 
-  function automatic bit rg_is_burst(input rg_burst_stride_t stride);
-    return RgBurstEn && (stride != '0);
+  function automatic bit rg_is_burst(input rg_burst_mask_t mask);
+    return RgBurstEn && (mask != '0);
   endfunction
 
   // Burst build: a request travels on ONE wide channel per slot (the lane-0 channel, n is a
@@ -625,9 +621,8 @@ package cachepool_pkg;
     // the linear group index; lower bits are the local tile within the group.
     logic [TileIDWidth-1:0]           dst_tile_id;
 `ifdef RG_BURST_EN
-    // Burst IDs (see RgBurstEn). Zero when not a burst. Echoed unchanged in the response,
-    // so the master side can scatter it back to its lanes.
-    rg_burst_stride_t                 burst_stride;
+    // Burst lane mask / IDs (see RgBurstEn). Zero when not a burst.
+    rg_burst_mask_t                   burst_mask;
     rg_burst_ids_t                    burst_req_id;
 `endif
   } remote_group_user_t;
@@ -677,7 +672,7 @@ package cachepool_pkg;
 
 `ifdef RG_BURST_EN
   // Wide request payload: word k / strb k belong to lane k (bits 32*k +: 32). A single request
-  // (burst_stride == 0) uses word 0 only, its lane is user.port_id.
+  // (burst_mask == 0) uses word 0 only, its lane is user.port_id.
   localparam int unsigned RgBurstDataW = NrSpatzVectorPorts * $bits(narrow_data_t);
   localparam int unsigned RgBurstStrbW = NrSpatzVectorPorts * $bits(narrow_strb_t);
 

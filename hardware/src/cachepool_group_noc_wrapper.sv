@@ -19,15 +19,20 @@
 // Request-side burst packer of ONE remote slot (inter-group NoC)
 // ---------------------------------------------------------------------------
 // Takes the NrSpatzVectorPorts vector-lane requests of one slot and presents ONE request per
-// cycle to the master xbar:
-//   - merge: all lanes valid in the same cycle, same kind of access, lane k at addr0 + 4k, addr0
-//     aligned to the block, same core / tile / is_fpu / dst_tile_id, and lane k really is vector
-//     lane k (user.port_id == k). Result: ONE wide request, burst_stride = 1, word k = lane k,
-//     user = user of lane 0, burst_req_id[k-1] = req_id of lane k. All lanes are consumed at once.
-//   - otherwise: the next valid lane (round robin) as a single request: data in word 0, its own
-//     lane stays in user.port_id, burst_stride = 0. Only that lane is consumed.
-// The merge decision depends on which lanes are valid *now*, so it is latched while the output
-// is valid but not accepted (stable payload for the xbar). valid never depends on ready.
+// cycle to the master xbar. Every cycle an anchor lane f is picked among the valid lanes that were
+// not yet issued in the current round (round robin among them, see "Anchor" below). Lane k (the anchor included) is a burst candidate if
+//   - it is valid, not an atomic, and accesses word k of its block (addr[AlignBits-1:0] == 4k),
+//   - its block (addr[31:AlignBits]) is the anchor's block,
+//   - write / size / core / tile / is_fpu / dst_tile_id equal the anchor's,
+//   - it really is vector lane k (user.port_id == k).
+//   merge : the anchor is a candidate and at least one other lane is. Result: ONE wide request,
+//           addr = block base, burst_mask = candidate lanes (holes allowed), word k = lane k,
+//           port_id = 0, req_id = id of lane 0, burst_req_id[k-1] = id of lane k. All masked
+//           lanes are consumed at once.
+//   single: otherwise the anchor alone: data in word 0, its own lane stays in user.port_id,
+//           burst_mask = 0. Only that lane is consumed.
+// The selection depends on which lanes are valid *now*, so it is latched while the output is
+// valid but not accepted (stable payload for the xbar). valid never depends on ready.
 module cachepool_rg_burst_pack
   import cachepool_pkg::*;
 (
@@ -46,72 +51,93 @@ module cachepool_rg_burst_pack
   localparam int unsigned NumLanes  = NrSpatzVectorPorts;
   localparam int unsigned DataW     = $bits(narrow_data_t);
   localparam int unsigned ByteW     = DataW / 8;
-  // The base must be aligned to the burst size (NumLanes words).
+  // Block = NumLanes words, word k of the block belongs to lane k.
   localparam int unsigned AlignBits = $clog2(NumLanes * ByteW);
+  localparam int unsigned AddrW     = $bits(narrow_addr_t);
   localparam int unsigned IdxW      = $clog2(NumLanes);
 
-  typedef logic [IdxW-1:0] lane_idx_t;
+  typedef logic [IdxW-1:0]     lane_idx_t;
+  typedef logic [NumLanes-1:0] lane_mask_t;
 
   // -------------------------------------------------------------------------
-  // Merge condition (full block only: no holes, no partial prefix)
+  // Anchor: fair per round, round robin inside the round
   // -------------------------------------------------------------------------
-  logic merge_comb;
+  // served_q holds the lanes that were issued in the current round, as anchor or as merge
+  // partner. The anchor is chosen among the valid lanes NOT yet served (elig). Only when every
+  // valid lane has been served does a new round start (elig falls back to all valid lanes).
+  // So each valid lane can be anchor at most once per round, and it is issued at least once per
+  // round. A merge group that covers several lane positions (e.g. lanes 1 and 3 in one block)
+  // gets one turn per round, not one turn per lane position. A lane that was invalid while the
+  // round ran is served first once it becomes valid.
+  // No lag is remembered beyond the round, so masked / tail lanes cannot carry a debt into later
+  // instructions. Lanes can still drift out of lockstep, but issue slots stay fair.
+  // The RR pointer only breaks ties inside a round: it follows the issued anchor + 1.
+  lane_idx_t  rr_q, rr_d;
+  lane_idx_t  first_comb, scan_idx;
+  lane_mask_t served_q, served_d;
+  lane_mask_t unserved_valid, elig;
 
-  always_comb begin
-    merge_comb = (&req_valid_i) && (req_i[0].addr[AlignBits-1:0] == '0);
-    for (int unsigned k = 0; k < NumLanes; k++) begin
-      merge_comb = merge_comb
-                && (req_i[k].amo              == reqrsp_pkg::AMONone)
-                && (req_i[k].write            == req_i[0].write)
-                && (req_i[k].size             == req_i[0].size)
-                && (req_i[k].addr             == req_i[0].addr + narrow_addr_t'(k * ByteW))
-                && (req_i[k].user.core_id     == req_i[0].user.core_id)
-                && (req_i[k].user.tile_id     == req_i[0].user.tile_id)
-                && (req_i[k].user.is_fpu      == req_i[0].user.is_fpu)
-                && (req_i[k].user.dst_tile_id == req_i[0].user.dst_tile_id)
-                // The lane is rebuilt from the position in the burst, it MUST be the real one,
-                // otherwise the response would be routed to the wrong plane / port.
-                && (req_i[k].user.port_id     == portid_t'(k));
-    end
-  end
-
-  // -------------------------------------------------------------------------
-  // Single request: next valid lane, round robin (no starvation of high lanes)
-  // -------------------------------------------------------------------------
-  lane_idx_t rr_q, rr_d;
-  lane_idx_t first_comb, scan_idx;
+  assign unserved_valid = req_valid_i & ~served_q;
+  assign elig           = (unserved_valid != '0) ? unserved_valid : req_valid_i;
 
   always_comb begin
     first_comb = '0;
     scan_idx   = '0;
     for (int unsigned i = NumLanes; i > 0; i--) begin
       scan_idx = rr_q + lane_idx_t'(i - 1);
-      if (req_valid_i[scan_idx]) first_comb = scan_idx;
+      if (elig[scan_idx]) first_comb = scan_idx;
     end
+  end
+
+  // -------------------------------------------------------------------------
+  // Burst candidates relative to the anchor
+  // -------------------------------------------------------------------------
+  remote_group_req_chan_t anchor;
+  lane_mask_t             cand, sel_comb;
+  logic                   merge_comb;
+
+  assign anchor = req_i[first_comb];
+
+  always_comb begin
+    for (int unsigned k = 0; k < NumLanes; k++) begin
+      cand[k] = req_valid_i[k]
+             && (req_i[k].amo                        == reqrsp_pkg::AMONone)
+             && (req_i[k].addr[AlignBits-1:0]        == AlignBits'(k * ByteW))
+             && (req_i[k].addr[AddrW-1:AlignBits]    == anchor.addr[AddrW-1:AlignBits])
+             && (req_i[k].write                      == anchor.write)
+             && (req_i[k].size                       == anchor.size)
+             && (req_i[k].user.core_id               == anchor.user.core_id)
+             && (req_i[k].user.tile_id               == anchor.user.tile_id)
+             && (req_i[k].user.is_fpu                == anchor.user.is_fpu)
+             && (req_i[k].user.dst_tile_id           == anchor.user.dst_tile_id)
+             // The lane is rebuilt from the position in the burst, it MUST be the real one,
+             // otherwise the response would be routed to the wrong plane / port.
+             && (req_i[k].user.port_id               == portid_t'(k));
+    end
+    // Merge only if the anchor itself fits and brings at least one partner along.
+    merge_comb = cand[first_comb] && ((cand & ~(lane_mask_t'(1) << first_comb)) != '0);
+    if (!(|req_valid_i))  sel_comb = '0;
+    else if (merge_comb)  sel_comb = cand;
+    else                  sel_comb = lane_mask_t'(1) << first_comb;
   end
 
   // -------------------------------------------------------------------------
   // Decision, latched while the output is not accepted
   // -------------------------------------------------------------------------
-  logic      locked_q, locked_d, merge_q, merge_d;
-  lane_idx_t first_q, first_d;
+  logic       locked_q, locked_d, merge_q, merge_d;
+  lane_idx_t  first_q, first_d;
+  lane_mask_t sel_q, sel_d;
 
-  logic      use_merge;
-  lane_idx_t use_first, base;
+  logic       use_merge;
+  lane_idx_t  use_first, base;
+  lane_mask_t sel_mask;
 
   assign use_merge = locked_q ? merge_q : merge_comb;
   assign use_first = locked_q ? first_q : first_comb;
-  assign base      = use_merge ? lane_idx_t'(0) : use_first;
-
-  logic [NumLanes-1:0] sel_mask;
+  assign sel_mask  = locked_q ? sel_q   : sel_comb;
+  assign base      = use_first;
 
   always_comb begin
-    sel_mask = '0;
-    if (use_merge) begin
-      sel_mask = '1;
-    end else if (locked_q || (|req_valid_i)) begin
-      sel_mask[use_first] = 1'b1;
-    end
     // Valid only if every selected lane is (still) valid; a locked selection can lose a lane
     // when the tile gates its requests during a cache flush.
     burst_valid_o = (|sel_mask) && ((sel_mask & ~req_valid_i) == '0);
@@ -125,34 +151,51 @@ module cachepool_rg_burst_pack
     locked_d = burst_valid_o && !burst_ready_i;
     merge_d  = use_merge;
     first_d  = use_first;
+    sel_d    = sel_mask;
     rr_d     = rr_q;
-    if (burst_valid_o && burst_ready_i && !use_merge) rr_d = use_first + lane_idx_t'(1);
+    served_d = served_q;
+    if (burst_valid_o && burst_ready_i) begin
+      rr_d = use_first + lane_idx_t'(1);
+      // The issued anchor was unserved -> same round, accumulate. Otherwise every lane of the
+      // burst was served already (fallback) -> this burst opens a new round.
+      // Decided on sel_mask / served_q, which are both stable while the decision is locked.
+      served_d = ((sel_mask & ~served_q) != '0) ? (served_q | sel_mask) : sel_mask;
+    end
   end
 
   `FF(locked_q, locked_d, 1'b0, clk_i, rst_ni)
   `FF(merge_q,  merge_d,  1'b0, clk_i, rst_ni)
   `FF(first_q,  first_d,  '0,   clk_i, rst_ni)
+  `FF(sel_q,    sel_d,    '0,   clk_i, rst_ni)
   `FF(rr_q,     rr_d,     '0,   clk_i, rst_ni)
+  `FF(served_q, served_d, '0,   clk_i, rst_ni)
 
   // -------------------------------------------------------------------------
-  // Output channel. burst_stride / burst_req_id are always set here, whatever the tile drives.
+  // Output channel. burst_mask / burst_req_id are always set here, whatever the tile drives.
   // -------------------------------------------------------------------------
   always_comb begin
     burst_o = '0;
     if (burst_valid_o) begin
-      burst_o.addr                     = req_i[base].addr;
-      burst_o.write                    = req_i[base].write;
-      burst_o.amo                      = req_i[base].amo;
-      burst_o.size                     = req_i[base].size;
-      burst_o.user                     = req_i[base].user;
-      burst_o.user.burst_stride        = rg_burst_stride_t'(use_merge);
-      burst_o.user.burst_req_id        = '0;
+      burst_o.addr                = req_i[base].addr;
+      burst_o.write               = req_i[base].write;
+      burst_o.amo                 = req_i[base].amo;
+      burst_o.size                = req_i[base].size;
+      burst_o.user                = req_i[base].user;
+      burst_o.user.burst_mask     = '0;
+      burst_o.user.burst_req_id   = '0;
       if (use_merge) begin
+        // Block base, lane 0 identity (the split rebuilds each lane from its word position).
+        burst_o.addr[AlignBits-1:0] = '0;
+        burst_o.user.port_id        = '0;
+        burst_o.user.req_id         = sel_mask[0] ? req_i[0].user.req_id : '0;
+        burst_o.user.burst_mask     = rg_burst_mask_t'(sel_mask);
         for (int unsigned k = 0; k < NumLanes; k++) begin
-          burst_o.data[k*DataW +: DataW] = req_i[k].data;
-          burst_o.strb[k*ByteW +: ByteW] = req_i[k].strb;
-          // Lane 0 keeps its id in user.req_id, lanes 1.. travel in burst_req_id.
-          if (k > 0) burst_o.user.burst_req_id[(k > 0) ? k - 1 : 0] = req_i[k].user.req_id;
+          if (sel_mask[k]) begin
+            burst_o.data[k*DataW +: DataW] = req_i[k].data;
+            burst_o.strb[k*ByteW +: ByteW] = req_i[k].strb;
+            // Lane 0 keeps its id in user.req_id, lanes 1.. travel in burst_req_id.
+            if (k > 0) burst_o.user.burst_req_id[(k > 0) ? k - 1 : 0] = req_i[k].user.req_id;
+          end
         end
       end else begin
         burst_o.data[DataW-1:0] = req_i[base].data;
@@ -168,12 +211,13 @@ module cachepool_rg_burst_pack
   //   stat_fire_lanes[k-1]   : accepted outputs that carried k lanes (k = 1: single, NumLanes: full)
   //   stat_single_valid[k-1] : accepted singles while k lanes were valid (k > 1: lanes were waiting
   //                            but did not merge)
-  //   stat_nm_*              : singles accepted while ALL lanes were valid, by reason the merge
-  //                            failed. The reasons are not exclusive (one single can count in several).
+  //   stat_nm_*              : singles accepted while at least two lanes were valid, by reason
+  //                            another valid lane could not join the anchor. The reasons are not
+  //                            exclusive (one single can count in several).
   //     locked   : merge possible now, but a single was already latched (lane skew)
-  //     misalign : lane 0 address not aligned to the burst size
-  //     noncontig: lane k not at addr0 + 4k
-  //     amo      : an atomic in the block
+  //     misalign : the anchor does not access its own word of the block (addr[3:2] != lane)
+  //     noncontig: another valid lane is in a different block or not at its own word
+  //     amo      : an atomic among the valid lanes
   //     rwsize   : mixed read/write or access size
   //     user     : core / tile / is_fpu / dst_tile_id differ
   //     portid   : lane k does not carry port_id k
@@ -187,28 +231,31 @@ module cachepool_rg_burst_pack
     logic [63:0] stat_nm_rwsize, stat_nm_user, stat_nm_portid;
     logic [63:0] stat_stall;
 
-    logic fire, all_valid;
+    logic fire, multi_valid;
     logic r_misalign, r_noncontig, r_amo, r_rwsize, r_user, r_portid;
 
-    assign fire      = burst_valid_o && burst_ready_i;
-    assign all_valid = &req_valid_i;
+    assign fire        = burst_valid_o && burst_ready_i;
+    assign multi_valid = $countones(req_valid_i) > 1;
 
     always_comb begin
-      r_misalign  = (req_i[0].addr[AlignBits-1:0] != '0);
+      r_misalign  = (anchor.addr[AlignBits-1:0] != AlignBits'(int'(first_comb) * ByteW));
       r_noncontig = 1'b0;
       r_amo       = 1'b0;
       r_rwsize    = 1'b0;
       r_user      = 1'b0;
       r_portid    = 1'b0;
       for (int unsigned k = 0; k < NumLanes; k++) begin
-        r_noncontig |= (req_i[k].addr != req_i[0].addr + narrow_addr_t'(k * ByteW));
-        r_amo       |= (req_i[k].amo != reqrsp_pkg::AMONone);
-        r_rwsize    |= (req_i[k].write != req_i[0].write) || (req_i[k].size != req_i[0].size);
-        r_user      |= (req_i[k].user.core_id     != req_i[0].user.core_id)
-                    || (req_i[k].user.tile_id     != req_i[0].user.tile_id)
-                    || (req_i[k].user.is_fpu      != req_i[0].user.is_fpu)
-                    || (req_i[k].user.dst_tile_id != req_i[0].user.dst_tile_id);
-        r_portid    |= (req_i[k].user.port_id != portid_t'(k));
+        if (req_valid_i[k]) begin
+          r_noncontig |= (req_i[k].addr[AlignBits-1:0]     != AlignBits'(k * ByteW))
+                      || (req_i[k].addr[AddrW-1:AlignBits] != anchor.addr[AddrW-1:AlignBits]);
+          r_amo       |= (req_i[k].amo != reqrsp_pkg::AMONone);
+          r_rwsize    |= (req_i[k].write != anchor.write) || (req_i[k].size != anchor.size);
+          r_user      |= (req_i[k].user.core_id     != anchor.user.core_id)
+                      || (req_i[k].user.tile_id     != anchor.user.tile_id)
+                      || (req_i[k].user.is_fpu      != anchor.user.is_fpu)
+                      || (req_i[k].user.dst_tile_id != anchor.user.dst_tile_id);
+          r_portid    |= (req_i[k].user.port_id != portid_t'(k));
+        end
       end
     end
 
@@ -231,7 +278,7 @@ module cachepool_rg_burst_pack
           if (!use_merge) begin
             stat_single_valid[$countones(req_valid_i) - 1] <=
               stat_single_valid[$countones(req_valid_i) - 1] + 64'd1;
-            if (all_valid) begin
+            if (multi_valid) begin
               if (merge_comb)  stat_nm_locked    <= stat_nm_locked    + 64'd1;
               if (r_misalign)  stat_nm_misalign  <= stat_nm_misalign  + 64'd1;
               if (r_noncontig) stat_nm_noncontig <= stat_nm_noncontig + 64'd1;
@@ -255,13 +302,13 @@ endmodule : cachepool_rg_burst_pack
 // Eject-side burst splitter (inter-group NoC), one per wide request channel
 // ---------------------------------------------------------------------------
 // Turns the wide eject flit back into the narrow lane requests the slave xbar saw before bursts:
-//   burst  (burst_stride != 0): one request on every output lane m = 0..NumLanes-1 with
-//          addr + 4m, word m / strb m, user.port_id = hdr.src_port_id = m,
+//   burst  (burst_mask != 0): one request on every output lane m with burst_mask[m] set,
+//          addr (block base) + 4m, word m / strb m, user.port_id = hdr.src_port_id = m,
 //          user.req_id = req_id (m = 0) or burst_req_id[m-1] (m > 0)
-//   single (burst_stride == 0): one request on output lane (port_id % NumLanes), unchanged
+//   single (burst_mask == 0): one request on output lane (port_id % NumLanes), unchanged
 //          (the scalar port, port_id >= NumLanes, shares the output of lane port_id % NumLanes,
 //          exactly like it shared the NoC channel before)
-// burst_stride / burst_req_id are cleared, so everything behind this block is identical to a
+// burst_mask / burst_req_id are cleared, so everything behind this block is identical to a
 // build without bursts, including the response path. Output lane m feeds slave xbar input
 // (tile, wide channel + m), i.e. the plane its response returns on (rg_noc_chan).
 // The flit is consumed once every wanted lane has accepted it (per-lane done bits).
@@ -288,9 +335,11 @@ module cachepool_rg_burst_split
   logic [NumLanes-1:0] want, fire, done_q, done_d;
   logic                all_done;
 
-  assign is_burst    = rg_is_burst(req_i.payload.user.burst_stride);
+  assign is_burst    = rg_is_burst(req_i.payload.user.burst_mask);
   assign single_lane = req_i.payload.user.port_id[IdxW-1:0];
-  assign want        = is_burst ? '1 : (NumLanes'(1) << single_lane);
+  // A burst only fans out to its masked lanes (holes are skipped, they need no done bit).
+  assign want        = is_burst ? NumLanes'(req_i.payload.user.burst_mask)
+                                : (NumLanes'(1) << single_lane);
 
   for (genvar m = 0; m < NumLanes; m++) begin : gen_lane
     noc_group_nreq_t lane_flit;
@@ -302,7 +351,7 @@ module cachepool_rg_burst_split
       lane_flit.payload.amo               = req_i.payload.amo;
       lane_flit.payload.size              = req_i.payload.size;
       lane_flit.payload.user              = req_i.payload.user;
-      lane_flit.payload.user.burst_stride = '0;
+      lane_flit.payload.user.burst_mask   = '0;
       lane_flit.payload.user.burst_req_id = '0;
       if (is_burst) begin
         lane_flit.hdr.src_port_id         = portid_t'(m);
@@ -335,11 +384,10 @@ module cachepool_rg_burst_split
 
   `FF(done_q, done_d, '0, clk_i, rst_ni)
 
-  `ASSERT(SplitStrideLegal,
-          req_valid_i |-> (req_i.payload.user.burst_stride == '0) ||
-                          (int'(req_i.payload.user.burst_stride) == 1),
+  `ASSERT(SplitBurstAligned,
+          req_valid_i && is_burst |-> (req_i.payload.addr[$clog2(NumLanes * ByteW)-1:0] == '0),
           clk_i, !rst_ni,
-          "cachepool_rg_burst_split: unsupported burst stride")
+          "cachepool_rg_burst_split: burst address not aligned to the block")
 
 endmodule : cachepool_rg_burst_split
 `endif
@@ -737,8 +785,8 @@ module cachepool_group_noc_wrapper
       // Burst build: fuse in front of the master xbar, bypass the xbar for responses
       // -----------------------------------------------------------------------
       // Requests: the NrSpatzVectorPorts vector lanes of every slot go through
-      // cachepool_rg_burst_pack (one wide request per cycle: all lanes fused if they form a legal
-      // burst, otherwise one single lane). That output and the slot's scalar port(s) are
+      // cachepool_rg_burst_pack (one wide request per cycle: every lane that hits the anchor
+      // lane's block at its own word is fused, holes allowed, otherwise one single lane). That output and the slot's scalar port(s) are
       // arbitrated by the master xbar onto the slot's wide NoC channel, the lane-0 channel
       // rg_noc_chan_jr(r, 0). The other request channels of the tile stay idle.
       //
@@ -775,7 +823,7 @@ module cachepool_group_noc_wrapper
         );
         assign burst_inp_sel[IBase] = WideSelW'(rg_noc_chan_jr(r, 0) / NrSpatzVectorPorts);
 
-        // Scalar port(s) of the slot: widened to a single (burst_stride = 0) wide request.
+        // Scalar port(s) of the slot: widened to a single (burst_mask = 0) wide request.
         for (genvar s = 0; s < NumScalarPerCC; s++) begin : gen_scalar
           localparam int unsigned P = PBase + NrSpatzVectorPorts + s;
           localparam int unsigned I = IBase + 1 + s;
@@ -790,7 +838,7 @@ module cachepool_group_noc_wrapper
             scalar_chan.strb[$bits(narrow_strb_t)-1:0] = mst_slv_req[P].strb;
             scalar_chan.size                      = mst_slv_req[P].size;
             scalar_chan.user                      = mst_slv_req[P].user;
-            scalar_chan.user.burst_stride         = '0;
+            scalar_chan.user.burst_mask           = '0;
             scalar_chan.user.burst_req_id         = '0;
           end
 
@@ -834,7 +882,7 @@ module cachepool_group_noc_wrapper
               lane_total += (k + 1) * i_burst_pack.gen_dbg.stat_fire_lanes[k];
             end
             if (lane_total != 0 || stat_scalar_fire != 0) begin
-              $display("[RG_BURST %m] lanes_per_req:%s | lane_singles_by_valid_lanes:%s | all_valid_not_merged: locked=%0d misalign=%0d noncontig=%0d amo=%0d rwsize=%0d user=%0d portid=%0d | lane_reqs=%0d merged_lane_pct=%0.1f stall=%0d | scalar: fire=%0d block=%0d",
+              $display("[RG_BURST %m] lanes_per_req:%s | lane_singles_by_valid_lanes:%s | multi_valid_not_merged: locked=%0d misalign=%0d noncontig=%0d amo=%0d rwsize=%0d user=%0d portid=%0d | lane_reqs=%0d merged_lane_pct=%0.1f stall=%0d | scalar: fire=%0d block=%0d",
                 fires, waits,
                 i_burst_pack.gen_dbg.stat_nm_locked,   i_burst_pack.gen_dbg.stat_nm_misalign,
                 i_burst_pack.gen_dbg.stat_nm_noncontig, i_burst_pack.gen_dbg.stat_nm_amo,
@@ -984,15 +1032,14 @@ module cachepool_group_noc_wrapper
         assign mst_xbar_req_ready[noc_port]             = packed_req_ready[noc_port];
 
 `ifdef RG_BURST_EN
-        // A burst must be a legal one: stride 1 (the only one implemented), base lane 0
-        // (never the scalar port).
-        `ASSERT(BurstStrideLegal,
+        // A burst must be a legal one: at least two lanes, base lane 0 (never the scalar port).
+        `ASSERT(BurstMaskLegal,
                 packed_req_valid[noc_port] |->
-                  (mst_xbar_req[noc_port].user.burst_stride == '0) ||
-                  (int'(mst_xbar_req[noc_port].user.burst_stride) == 1 &&
+                  (mst_xbar_req[noc_port].user.burst_mask == '0) ||
+                  ($countones(mst_xbar_req[noc_port].user.burst_mask) > 1 &&
                    mst_xbar_req[noc_port].user.port_id == '0),
                 clk_i, !rst_ni,
-                "cachepool_group_noc_wrapper: illegal burst stride/base lane on inter-group request")
+                "cachepool_group_noc_wrapper: illegal burst mask/base lane on inter-group request")
 `endif
 
       end
