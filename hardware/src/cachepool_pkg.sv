@@ -568,31 +568,50 @@ package cachepool_pkg;
   endfunction
 
   // -------------------------------------------------------------------------
-  // Burst extension: fuse the vector lanes of one slot into one wide request
+  // Burst extension: wide inter-group NoC straight into the cache controllers
   // -------------------------------------------------------------------------
-  // Requests only: the NrSpatzVectorPorts vector lanes of a slot are fused into one wide request
-  // in front of the master xbar (cachepool_rg_burst_pack) and split back into the original lane
-  // requests behind the router eject, in front of the slave xbar (cachepool_rg_burst_split).
-  // Responses are never fused: every lane's response returns over the regular narrow response
-  // network.
   // Build switch: define RG_BURST_EN. Only WHETHER it is defined matters, its value is ignored
   // (-DRG_BURST_EN=0 enables it as well, the struct fields below are `ifdef'd).
   //
+  // Requests: the NrSpatzVectorPorts vector lanes of a slot are fused into one wide request in
+  // front of the master xbar (cachepool_rg_burst_pack). The destination group does NOT split it:
+  // its slave xbar delivers the wide flit straight to the target cache controller, where
+  // cachepool_rg_ctrl_port puts lane k on controller port k (next to the local interco traffic)
+  // and the controller's own coalescer merges the lanes into one access. The interco of the
+  // destination tile is bypassed (its inter-group receive ports are tied off).
+  // Responses: the controller responses of foreign groups are diverted in front of the interco
+  // and fused again (cachepool_rg_ctrl_port), back over the wide response network, and split per
+  // lane at the source (cachepool_rg_rsp_split) into the ports the requests came from.
+  // The Snitch scalar port(s) take the same path as singles (they reach the controller through
+  // its AMO unit, as before).
+  //
   // The wide payload is one NrSpatzVectorPorts-word aligned block (128b for 4 lanes of 32b).
   // Word k of the block belongs to vector lane k. A burst is identified by user.burst_mask:
-  //   0      : not a burst (single 32b access, as today: data in word 0, lane in port_id)
+  //   0      : not a burst (single 32b access: data in word 0, port in port_id, vector or scalar)
   //   != 0   : burst, bit k set = lane k accesses word k of the block at addr (aligned to the
   //            block). Any subset of lanes is possible, holes included (e.g. 4'b1011, 4'b1001).
+  //            Requests carry at least two lanes; responses may carry a single one.
   //
   // A burst always uses the lanes of one core, slot r from core_id as for singles, and travels
-  // with user.port_id = 0 on that core's own (lane-0) channel. The lane of each data word follows
-  // from its position in the payload (bits 32*k +: 32 = lane k).
+  // with user.port_id = 0. The lane of each data word follows from its position in the payload
+  // (bits 32*k +: 32 = lane k).
   // The only other per-lane information is the outstanding-load id: lane 0 uses user.req_id,
   // lanes 1..NrSpatzVectorPorts-1 use user.burst_req_id[k-1] (ids of masked-off lanes are 0).
+  //
+  // NumNoCPortsPerTile is the number of wide request routers AND wide response routers of each
+  // tile. Slot r uses request and response channel rg_wide_chan(r) (see below).
   localparam bit          RgBurstEn          = `ifdef RG_BURST_EN 1'b1 `else 1'b0 `endif;
   localparam int unsigned RgBurstMaskW       = RgBurstEn ? NrSpatzVectorPorts : 1;
   localparam int unsigned RgBurstNumExtraIds = (RgBurstEn && NrSpatzVectorPorts > 1)
                                              ? (NrSpatzVectorPorts - 1) : 1;
+  // Address bits of one burst block (16B for 4 lanes of 32b).
+  localparam int unsigned RgBurstAlignBits   = $clog2(NrSpatzVectorPorts * 4);
+
+  // Arbitration at a cache controller port between remote (inter-group) and local (interco)
+  // requests: on a conflict, the local side wins RgCtrlLocalWeight times per remote win.
+  // 1 = strict alternation. The local side itself already aggregates every local core and
+  // intra-group remote port of the interco.
+  localparam int unsigned RgCtrlLocalWeight  = 1;
 
   typedef logic   [RgBurstMaskW-1:0]                   rg_burst_mask_t;
   typedef reqid_t [RgBurstNumExtraIds-1:0]             rg_burst_ids_t;
@@ -601,11 +620,53 @@ package cachepool_pkg;
     return RgBurstEn && (mask != '0);
   endfunction
 
-  // Burst build: a request travels on ONE wide channel per slot (the lane-0 channel, n is a
-  // multiple of NrSpatzVectorPorts). The other request channels of each group of
-  // NrSpatzVectorPorts channels carry no traffic and get no router.
-  function automatic bit rg_req_chan_used(input int unsigned n);
-    return !RgBurstEn || ((n % NrSpatzVectorPorts) == 0);
+  // Burst build: slot r of a tile owns request channel AND response channel n = r % NumNoCPorts-
+  // PerTile. Static, so the requests of one slot keep their order through the NoC, and every
+  // source-side port is fed by exactly one response channel (no arbitration at the eject).
+  function automatic int unsigned rg_wide_chan(input int unsigned r);
+    return r % NumNoCPortsPerTile;
+  endfunction
+
+  // Tile ids of different groups (tile_id = {group, local tile}).
+  function automatic bit rg_foreign_group(input logic [TileIDWidth-1:0] tile_a,
+                                          input logic [TileIDWidth-1:0] tile_b);
+    // Unsigned operands throughout: logic vectors and int unsigned constants.
+    return (tile_a / NumTilesPerGroup) != (tile_b / NumTilesPerGroup);
+  endfunction
+
+  // Address decode of an inter-group request in its destination group. It mirrors the routing of
+  // tcdm_cache_interco for a shared line (inter-group requests never target a private bank):
+  //   [ ... | group | local tile | bank | offset ], bank field at bit ofst.
+  // Local tile inside the destination group.
+  function automatic int unsigned rg_dst_tile(input narrow_addr_t addr, input int unsigned ofst);
+    return (addr >> (ofst + $clog2(NumL1CtrlTile))) % NumTilesPerGroup;
+  endfunction
+
+  // Cache controller inside the destination tile (shared partition: num_private.. NumL1CtrlTile-1,
+  // modulo folded, as gen_req_sel of tcdm_cache_interco).
+  function automatic int unsigned rg_dst_ctrl(input narrow_addr_t addr,
+                                              input int unsigned  ofst,
+                                              input int unsigned  num_private);
+    int unsigned bank, num_shared;
+    bank       = (addr >> ofst) % NumL1CtrlTile;
+    num_shared = NumL1CtrlTile - num_private;
+    // num_shared == 0 (all private) never sends inter-group requests; keep the decode defined.
+    if (num_private == 0 || num_shared == 0 || num_private > NumL1CtrlTile) return bank;
+    return num_private + (bank % num_shared);
+  endfunction
+
+  // Address rotation applied by tcdm_cache_interco on the way into a cache controller
+  // (gen_scramble): the nbits routing bits at ofst move to the MSBs, the controller stores this
+  // form. Requests that reach a controller without passing the interco must be rotated alike;
+  // nbits is the controller's rotation (cachepool_tile: refill_bits_to_rotate).
+  function automatic narrow_addr_t rg_addr_rotate(input narrow_addr_t addr,
+                                                  input int unsigned  ofst,
+                                                  input int unsigned  nbits);
+    narrow_addr_t lower, rot_field, upper;
+    lower     = addr & ((narrow_addr_t'(1) << ofst) - 1);
+    rot_field = (addr >> ofst) & ((narrow_addr_t'(1) << nbits) - 1);
+    upper     = addr >> (ofst + nbits);
+    return lower | (upper << ofst) | (rot_field << ($bits(narrow_addr_t) - nbits));
   endfunction
 
   typedef struct packed {
@@ -664,7 +725,7 @@ package cachepool_pkg;
   } noc_group_hdr_t;
 
   // Inter-group NoC flit types (payload + routing header).
-  // Narrow request flit: ONE 32b lane access. This is what the slave xbar and the tiles see.
+  // Narrow request flit: ONE 32b lane access, as seen by the slave xbar of a non-burst build.
   typedef struct packed {
     remote_group_req_chan_t payload;
     noc_group_hdr_t         hdr;
@@ -689,16 +750,28 @@ package cachepool_pkg;
   typedef remote_group_req_chan_t noc_group_req_chan_t;
 `endif
 
-  // Request flit on the inter-group mesh (wide in a burst build, narrow otherwise). The
-  // response flit stays narrow in both builds.
+`ifdef RG_BURST_EN
+  // Wide response payload: word k belongs to lane k if user.burst_mask[k] is set; a single
+  // response (burst_mask == 0) uses word 0, its port is user.port_id (vector or scalar).
+  typedef struct packed {
+    logic [RgBurstDataW-1:0] data;
+    logic                    error;
+    logic                    write;
+    remote_group_user_t      user;
+  } noc_group_rsp_chan_t;
+`else
+  typedef remote_group_rsp_chan_t noc_group_rsp_chan_t;
+`endif
+
+  // Request / response flits on the inter-group mesh (wide in a burst build, narrow otherwise).
   typedef struct packed {
     noc_group_req_chan_t payload;
     noc_group_hdr_t      hdr;
   } noc_group_req_t;
 
   typedef struct packed {
-    remote_group_rsp_chan_t payload;
-    noc_group_hdr_t         hdr;
+    noc_group_rsp_chan_t payload;
+    noc_group_hdr_t      hdr;
   } noc_group_rsp_t;
 
   //////////////////////////////

@@ -177,6 +177,15 @@ module cachepool_tile
     /// Inter-group remote access ports (from other groups)
     input  remote_group_req_t [TotRGPorts:0]              remote_group_req_i,
     output remote_group_rsp_t [TotRGPorts:0]              remote_group_rsp_o,
+    /// Inter-group burst ports (RG_BURST_EN), one per cache controller: requests from other
+    /// groups enter the controller next to the interco (cachepool_rg_ctrl_port), their responses
+    /// leave towards the NoC. Unused without bursts.
+    input  noc_group_req_chan_t [NumL1CtrlTile-1:0]       rg_ctrl_req_i,
+    input  logic                [NumL1CtrlTile-1:0]       rg_ctrl_req_valid_i,
+    output logic                [NumL1CtrlTile-1:0]       rg_ctrl_req_ready_o,
+    output noc_group_rsp_chan_t [NumL1CtrlTile-1:0]       rg_ctrl_rsp_o,
+    output logic                [NumL1CtrlTile-1:0]       rg_ctrl_rsp_valid_o,
+    input  logic                [NumL1CtrlTile-1:0]       rg_ctrl_rsp_ready_i,
     /// Peripheral signals
     output icache_l1_events_t [NrHarts-1:0]               icache_events_o,
     input  logic                                          icache_prefetch_enable_i,
@@ -453,6 +462,12 @@ module cachepool_tile
   logic  [NrTCDMPortsCores-1:0] tcdm_rsp_ready;
   logic  [NrTCDMPortsPerCore-1:0][NumL1CtrlTile-1:0] cache_pready, cache_xbar_pready;
   logic  [NrTCDMPortsPerCore-1:0][NumL1CtrlTile-1:0] cache_amo_pready;
+
+  // Controller side of the inter-group burst port (cachepool_rg_ctrl_port), between the interco
+  // outputs (cache_xbar_*) and the flush gate. Without bursts a plain pass-through.
+  tcdm_req_t  [NrTCDMPortsPerCore-1:0][NumL1CtrlTile-1:0] cache_inj_req;
+  tcdm_rsp_t  [NrTCDMPortsPerCore-1:0][NumL1CtrlTile-1:0] cache_inj_rsp;
+  logic       [NrTCDMPortsPerCore-1:0][NumL1CtrlTile-1:0] cache_inj_pready;
 
   always_comb begin : cache_flush_protection
     for (int j = 0; unsigned'(j) < NrTCDMPortsCores; j++) begin
@@ -789,7 +804,7 @@ module cachepool_tile
           .clk_i            (clk_i                    ),
           .rst_ni           (rst_ni                   ),
           .core_req_i       (cache_ctrl_req   [j][cb] ),
-          .core_rsp_ready_i (cache_xbar_pready[j][cb] ),
+          .core_rsp_ready_i (cache_inj_pready [j][cb] ),
           .core_rsp_o       (cache_bank_rsp   [j][cb] ),
           .mem_req_o        (cache_amo_req    [j][cb] ),
           .mem_rsp_ready_o  (cache_amo_pready [j][cb] ),
@@ -875,7 +890,7 @@ module cachepool_tile
           .ready_o ( cache_rsp_ready  [cb][j]         ),
           .data_i  ( cache_rsp_reg.p                  ),
           .valid_o ( cache_bank_rsp[j][cb].p_valid    ),
-          .ready_i ( cache_xbar_pready[j][cb]         ),
+          .ready_i ( cache_inj_pready [j][cb]         ),
           .data_o  ( cache_bank_rsp[j][cb].p          )
         );
 
@@ -897,15 +912,130 @@ module cachepool_tile
     end
   end
 
+  // Inter-group burst port of every cache controller (RG_BURST_EN): requests from other groups
+  // join the interco traffic in front of the flush gate, their responses are diverted from the
+  // interco. Without bursts the interco outputs pass straight through.
+`ifdef RG_BURST_EN
+  // Rotation of each controller, as gen_scramble of tcdm_cache_interco (refill_bits_to_rotate).
+  localparam int unsigned RgRotWidth = $clog2($clog2(NumL1CtrlTile)
+                                              + $clog2(NumL1CacheCtrl / NumL1CtrlTile) + 1) + 1;
+
+  for (genvar cb = 0; cb < NumL1CtrlTile; cb++) begin : gen_rg_ctrl
+    tcdm_req_t [NrTCDMPortsPerCore-1:0] xbar_req;
+    tcdm_rsp_t [NrTCDMPortsPerCore-1:0] xbar_rsp;
+    logic      [NrTCDMPortsPerCore-1:0] xbar_pready;
+    tcdm_req_t [NrTCDMPortsPerCore-1:0] inj_req;
+    tcdm_rsp_t [NrTCDMPortsPerCore-1:0] inj_rsp;
+    logic      [NrTCDMPortsPerCore-1:0] inj_pready;
+    logic      [RgRotWidth-1:0]         rot_bits;
+
+    assign rot_bits = (cb < int'(num_private_cache))
+          ? (group_fold ? RgRotWidth'($clog2(NumL1CtrlTile) + $clog2(NumTilesPerGroup))
+                        : RgRotWidth'($clog2(NumL1CtrlTile)))
+          : RgRotWidth'($clog2(NumL1CtrlTile) + $clog2(NumL1CacheCtrl / NumL1CtrlTile));
+
+    for (genvar j = 0; j < NrTCDMPortsPerCore; j++) begin : gen_plane
+      assign xbar_req   [j]     = cache_xbar_req  [j][cb];
+      assign cache_xbar_rsp[j][cb] = xbar_rsp    [j];
+      assign xbar_pready[j]     = cache_xbar_pready[j][cb];
+      assign cache_inj_req[j][cb]  = inj_req     [j];
+      assign inj_rsp    [j]     = cache_inj_rsp   [j][cb];
+      assign cache_inj_pready[j][cb] = inj_pready[j];
+    end
+
+    cachepool_rg_ctrl_port #(
+      .CtrlIdx     ( cb                       ),
+      .RotWidth    ( RgRotWidth               ),
+      .OfstWidth   ( $bits(dynamic_offset_q)  )
+    ) i_rg_ctrl_port (
+      .clk_i,
+      .rst_ni,
+      .tile_id_i        ( tile_id_i                                    ),
+      .ofst_i           ( dynamic_offset_q                             ),
+      .rot_bits_i       ( rot_bits                                     ),
+      .num_private_i    ( L1PrivPartWidth'(num_private_cache)          ),
+      .l1d_busy_i       ( l1d_busy_i                                   ),
+      .rg_req_i         ( rg_ctrl_req_i      [cb]                      ),
+      .rg_req_valid_i   ( rg_ctrl_req_valid_i[cb]                      ),
+      .rg_req_ready_o   ( rg_ctrl_req_ready_o[cb]                      ),
+      .rg_rsp_o         ( rg_ctrl_rsp_o      [cb]                      ),
+      .rg_rsp_valid_o   ( rg_ctrl_rsp_valid_o[cb]                      ),
+      .rg_rsp_ready_i   ( rg_ctrl_rsp_ready_i[cb]                      ),
+      .xbar_req_i       ( xbar_req                                     ),
+      .xbar_rsp_o       ( xbar_rsp                                     ),
+      .xbar_rsp_ready_i ( xbar_pready                                  ),
+      .ctrl_req_o       ( inj_req                                      ),
+      .ctrl_rsp_i       ( inj_rsp                                      ),
+      .ctrl_rsp_ready_o ( inj_pready                                   )
+    );
+  end
+
+  // Debug statistics of the tile's inter-group controller ports (simulation only), summed over
+  // the controllers. req: flits / controller accesses they made / cycles lost to the interco.
+  // rsp: response flits by fused vector lanes, scalar singles, cycles waiting for the NoC.
+`ifndef TARGET_SYNTHESIS
+`ifdef NOC_DEBUG_COUNTERS
+  if (`NOC_DEBUG_COUNTERS != 0) begin : gen_rg_ctrl_dbg
+    logic [63:0] req_flits [NumL1CtrlTile], req_lanes [NumL1CtrlTile], req_wait [NumL1CtrlTile];
+    logic [63:0] rsp_scalar [NumL1CtrlTile], rsp_stall [NumL1CtrlTile];
+    logic [63:0] rsp_lanes [NumL1CtrlTile][NrSpatzVectorPorts];
+
+    for (genvar cb = 0; cb < NumL1CtrlTile; cb++) begin : gen_cb
+      assign req_flits [cb] = gen_rg_ctrl[cb].i_rg_ctrl_port.gen_dbg.stat_req_flits;
+      assign req_lanes [cb] = gen_rg_ctrl[cb].i_rg_ctrl_port.gen_dbg.stat_req_lanes;
+      assign req_wait  [cb] = gen_rg_ctrl[cb].i_rg_ctrl_port.gen_dbg.stat_req_wait;
+      assign rsp_scalar[cb] = gen_rg_ctrl[cb].i_rg_ctrl_port.gen_dbg.stat_rsp_scalar;
+      assign rsp_stall [cb] = gen_rg_ctrl[cb].i_rg_ctrl_port.gen_dbg.stat_rsp_stall;
+      for (genvar k = 0; k < NrSpatzVectorPorts; k++) begin : gen_k
+        assign rsp_lanes[cb][k] = gen_rg_ctrl[cb].i_rg_ctrl_port.gen_dbg.stat_rsp_lanes[k];
+      end
+    end
+
+    final begin
+      automatic logic [63:0] flits = '0, lanes = '0, waits = '0, scalar = '0, stall = '0;
+      automatic logic [63:0] vflits = '0, vlanes = '0;
+      automatic string       hist = "";
+      for (int unsigned cb = 0; cb < NumL1CtrlTile; cb++) begin
+        flits  += req_flits[cb];
+        lanes  += req_lanes[cb];
+        waits  += req_wait[cb];
+        scalar += rsp_scalar[cb];
+        stall  += rsp_stall[cb];
+      end
+      for (int unsigned k = 0; k < NrSpatzVectorPorts; k++) begin
+        automatic logic [63:0] cnt = '0;
+        for (int unsigned cb = 0; cb < NumL1CtrlTile; cb++) cnt += rsp_lanes[cb][k];
+        hist   = {hist, $sformatf(" %0d=%0d", k + 1, cnt)};
+        vflits += cnt;
+        vlanes += (k + 1) * cnt;
+      end
+      if (flits != 0 || vflits != 0 || scalar != 0) begin
+        $display("[RG_CTRL %m] req: flits=%0d accesses=%0d accesses_per_flit=%0.2f wait=%0d | rsp: lanes_per_flit:%s scalar=%0d vector_lanes_per_flit=%0.2f stall=%0d",
+          flits, lanes, (flits != 0) ? real'(lanes) / real'(flits) : 0.0, waits,
+          hist, scalar, (vflits != 0) ? real'(vlanes) / real'(vflits) : 0.0, stall);
+      end
+    end
+  end
+`endif
+`endif
+`else
+  assign cache_inj_req       = cache_xbar_req;
+  assign cache_xbar_rsp      = cache_inj_rsp;
+  assign cache_inj_pready    = cache_xbar_pready;
+  assign rg_ctrl_req_ready_o = '0;
+  assign rg_ctrl_rsp_o       = '0;
+  assign rg_ctrl_rsp_valid_o = '0;
+`endif
+
   // Post-xbar flush gate, all ports: suppress q_valid into the banks during a flush, and gate
   // q_ready back to the interco so the xbar cannot dequeue a request already at its output.
   always_comb begin : cache_xbar_flush_gate
     for (int j = 0; j < NrTCDMPortsPerCore; j++) begin
       for (int cb = 0; cb < NumL1CtrlTile; cb++) begin
-        cache_ctrl_req[j][cb]         = cache_xbar_req[j][cb];
-        cache_ctrl_req[j][cb].q_valid = cache_xbar_req[j][cb].q_valid && !l1d_busy_i;
-        cache_xbar_rsp[j][cb]         = cache_bank_rsp[j][cb];
-        cache_xbar_rsp[j][cb].q_ready = cache_bank_rsp[j][cb].q_ready && !l1d_busy_i;
+        cache_ctrl_req[j][cb]         = cache_inj_req[j][cb];
+        cache_ctrl_req[j][cb].q_valid = cache_inj_req[j][cb].q_valid && !l1d_busy_i;
+        cache_inj_rsp[j][cb]          = cache_bank_rsp[j][cb];
+        cache_inj_rsp[j][cb].q_ready  = cache_bank_rsp[j][cb].q_ready && !l1d_busy_i;
       end
     end
   end

@@ -167,6 +167,15 @@ module cachepool_group
     /// Inter-group remote access ports (from other groups)
     input  remote_group_req_t            [TotRGPorts:0] remote_group_req_i,
     output remote_group_rsp_t            [TotRGPorts:0] remote_group_rsp_o,
+    /// Inter-group burst ports (RG_BURST_EN), one per cache controller, flattened
+    /// [NumTilesPerGroup][NumL1CtrlTile]: remote requests straight into the controller, their
+    /// responses back to the NoC. Unused (tied off by the wrapper) without bursts.
+    input  noc_group_req_chan_t [NumTilesPerGroup*NumL1CtrlTile-1:0] rg_ctrl_req_i,
+    input  logic                [NumTilesPerGroup*NumL1CtrlTile-1:0] rg_ctrl_req_valid_i,
+    output logic                [NumTilesPerGroup*NumL1CtrlTile-1:0] rg_ctrl_req_ready_o,
+    output noc_group_rsp_chan_t [NumTilesPerGroup*NumL1CtrlTile-1:0] rg_ctrl_rsp_o,
+    output logic                [NumTilesPerGroup*NumL1CtrlTile-1:0] rg_ctrl_rsp_valid_o,
+    input  logic                [NumTilesPerGroup*NumL1CtrlTile-1:0] rg_ctrl_rsp_ready_i,
 
     // Direct-wire barrier to cluster level (group-level barrier resolves
     // group-local rounds internally, only forwarding when needed), one per
@@ -699,6 +708,12 @@ module cachepool_group
         .remote_group_rsp_i       ( '0                                               ),
         .remote_group_req_i       ( '0                                               ),
         .remote_group_rsp_o       (                                                  ),
+        .rg_ctrl_req_i            ( '0                                               ),
+        .rg_ctrl_req_valid_i      ( '0                                               ),
+        .rg_ctrl_req_ready_o      ( rg_ctrl_req_ready_o[t*NumL1CtrlTile+:NumL1CtrlTile] ),
+        .rg_ctrl_rsp_o            ( rg_ctrl_rsp_o      [t*NumL1CtrlTile+:NumL1CtrlTile] ),
+        .rg_ctrl_rsp_valid_o      ( rg_ctrl_rsp_valid_o[t*NumL1CtrlTile+:NumL1CtrlTile] ),
+        .rg_ctrl_rsp_ready_i      ( '1                                               ),
         // Cache Refill Ports (now internal, connected to group-level xbar)
         .cache_refill_req_o       ( cache_refill_req[t*NumL1CtrlTile+:NumL1CtrlTile] ),
         .cache_refill_rsp_i       ( cache_refill_rsp[t*NumL1CtrlTile+:NumL1CtrlTile] ),
@@ -793,6 +808,13 @@ module cachepool_group
         .remote_group_rsp_i       ( remote_group_rsp_i      [t*NumRemoteGroupPortTile+:NumRemoteGroupPortTile]),
         .remote_group_req_i       ( remote_group_req_i      [t*NumRemoteGroupPortTile+:NumRemoteGroupPortTile]),
         .remote_group_rsp_o       ( remote_group_rsp_o      [t*NumRemoteGroupPortTile+:NumRemoteGroupPortTile]),
+        // Inter-group burst ports of the tile's cache controllers
+        .rg_ctrl_req_i            ( rg_ctrl_req_i      [t*NumL1CtrlTile+:NumL1CtrlTile]          ),
+        .rg_ctrl_req_valid_i      ( rg_ctrl_req_valid_i[t*NumL1CtrlTile+:NumL1CtrlTile]          ),
+        .rg_ctrl_req_ready_o      ( rg_ctrl_req_ready_o[t*NumL1CtrlTile+:NumL1CtrlTile]          ),
+        .rg_ctrl_rsp_o            ( rg_ctrl_rsp_o      [t*NumL1CtrlTile+:NumL1CtrlTile]          ),
+        .rg_ctrl_rsp_valid_o      ( rg_ctrl_rsp_valid_o[t*NumL1CtrlTile+:NumL1CtrlTile]          ),
+        .rg_ctrl_rsp_ready_i      ( rg_ctrl_rsp_ready_i[t*NumL1CtrlTile+:NumL1CtrlTile]          ),
         // Cache Refill Ports (now internal, connected to group-level xbar)
         .cache_refill_req_o       ( cache_refill_req[t*NumL1CtrlTile+:NumL1CtrlTile]            ),
         .cache_refill_rsp_i       ( cache_refill_rsp[t*NumL1CtrlTile+:NumL1CtrlTile]            ),
