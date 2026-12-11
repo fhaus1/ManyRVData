@@ -55,6 +55,7 @@ sources:
   - hardware/src/cachepool_cluster_barrier.sv
   # ICache
   - hardware/src/axi_hier_interco.sv
+  - hardware/src/override/cachepool_cache_ctrl.sv # Todo: change this into a patch or its own fork instead of overriding
   # Level 2
   - hardware/src/cachepool_tile.sv
   # Level 3

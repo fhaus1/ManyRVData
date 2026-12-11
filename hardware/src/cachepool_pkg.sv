@@ -607,10 +607,11 @@ package cachepool_pkg;
   // Address bits of one burst block (16B for 4 lanes of 32b).
   localparam int unsigned RgBurstAlignBits   = $clog2(NrSpatzVectorPorts * 4);
 
-  // Arbitration at a cache controller port between remote (inter-group) and local (interco)
-  // requests: on a conflict, the local side wins RgCtrlLocalWeight times per remote win.
-  // 1 = strict alternation. The local side itself already aggregates every local core and
-  // intra-group remote port of the interco.
+  // Arbitration at a cache controller's scalar port between remote (inter-group) Snitch and
+  // local (interco) requests: on a conflict, the local side wins RgCtrlLocalWeight times per
+  // remote win. 1 = strict alternation. The local side itself already aggregates every local core
+  // and intra-group remote port of the interco. Remote vector accesses do not use the controller
+  // ports: they compete at the cache input with the coalescer and the Snitch path (round robin).
   localparam int unsigned RgCtrlLocalWeight  = 1;
 
   typedef logic   [RgBurstMaskW-1:0]                   rg_burst_mask_t;

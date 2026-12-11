@@ -9,8 +9,10 @@
 // Burst build (RG_BURST_EN): NumNoCPortsPerTile wide (NrSpatzVectorPorts x 32b) request and
 // response routers per tile. The slave xbar dispatches every ejected request straight to its
 // target cache controller (cachepool_rg_ctrl_port inside the tile) and returns the controller's
-// wide responses; the interco of the destination tile is bypassed. See cachepool_pkg (burst
-// extension) for the flit format.
+// wide responses; the interco of the destination tile is bypassed. Vector flits also bypass the
+// controller's coalescer: they enter the cache through the controller's remote port
+// (hardware/src/override/cachepool_cache_ctrl.sv) as one access and return as one response.
+// See cachepool_pkg (burst extension) for the flit format.
 //
 // The helper modules below (cachepool_rg_*) belong to the burst build; cachepool_rg_ctrl_port
 // is instantiated inside cachepool_tile.
@@ -390,27 +392,28 @@ endmodule : cachepool_rg_rsp_split
 // ---------------------------------------------------------------------------
 // Inter-group port of ONE cache controller (instantiated inside cachepool_tile)
 // ---------------------------------------------------------------------------
-// Sits between the outputs of the NrTCDMPortsPerCore interco planes towards this controller and
-// the controller ports, in front of the flush gate and the AMO unit: the controller sees a
-// remote request exactly like an interco request, in the interco's (rotated) address form, and
-// remote Snitch AMOs / LR / SC still pass the AMO unit.
+// Receives the wide flits the group's slave xbar delivers to this controller (registered at the
+// tile boundary, i_req_cut) and returns its responses (i_rsp_cut).
 //
-// Requests: one wide flit from the group's slave xbar (registered at the tile boundary).
-//   burst : lane k -> controller port k, addr = rotated block base + 4k, word / strb k, id of lane k
-//   single: port user.port_id (vector lane or scalar / AMO port), word 0
-//   The flit competes with the interco only on the ports it needs. Conflicts are resolved per
-//   controller with a weighted round robin: LocalWeight interco wins per remote win (the interco
-//   side already aggregates all local cores and intra-group ports). Once presented, the flit
-//   stays on its ports until every lane is accepted (no retraction), so its lanes reach the
-//   coalescer together and leave it as ONE cache access. Ports the flit does not need keep
-//   serving the interco meanwhile.
-// Responses: a controller response whose user.tile_id lies in another group belongs to a remote
-//   request (inter-group requests reach a controller only through this port, the inter-group
-//   receive ports of the interco are tied off). It is diverted from the interco and fused with
-//   the other foreign responses of the same requester (tile_id, core_id, write, is_fpu) that are
-//   present at the vector ports in the same cycle: one wide response flit, lane k = port k. A
-//   scalar port response leaves as a single. Fusing never waits for a lane: a lane that arrives
-//   late (e.g. behind local responses in its port) leaves in a later flit.
+// Vector flits (bursts and single vector lanes): the flit already is one coalesced access, so it
+//   bypasses the interco, the controller ports and the coalescer. It is handed to the
+//   controller's remote port (cachepool_cache_ctrl override, RemotePortEn) in the coalescer's
+//   downstream format: rotated window address, window data / byte mask, and per lane the hit,
+//   the window word and the metadata. The response comes back from the same port as ONE window
+//   response and leaves as ONE wide flit (lane k = word ofsts[k] of the window).
+//   The interco address rotation is computed in front of i_req_cut, so between i_req_cut and
+//   the cache there is only the controller's input arbitration (coalescer / Snitch / remote,
+//   round robin). Data placement is combinational on both sides, as in the coalescer.
+//
+// Scalar flits (Snitch, incl. AMO / LR / SC): port user.port_id of the controller, in the
+//   interco's form, in front of the flush gate and the AMO unit. The flit competes with the
+//   interco on that port only (weighted round robin: LocalWeight interco wins per remote win).
+//   Responses on a scalar port whose user.tile_id lies in another group are diverted from the
+//   interco (inter-group requests reach a controller only through this port, the inter-group
+//   receive ports of the interco are tied off).
+//
+// Flush (l1d_busy_i): no new access is started and no response is sent to the NoC, as on the
+// interco path. An access already presented to the controller stays until it is accepted.
 module cachepool_rg_ctrl_port
   import cachepool_pkg::*;
 #(
@@ -419,8 +422,16 @@ module cachepool_rg_ctrl_port
   /// Width of the rotation amount / bank offset
   parameter int unsigned RotWidth    = 1,
   parameter int unsigned OfstWidth   = 1,
-  /// Interco wins per remote win when both want the same controller port
-  parameter int unsigned LocalWeight = RgCtrlLocalWeight
+  /// Coalescer window of the controller in bits (CoalescerDataWidth) and its hit map width
+  parameter int unsigned WinWidth    = 128,
+  parameter int unsigned CoalPorts   = NrSpatzVectorPorts,
+  /// Interco wins per remote win when both want the same (scalar) controller port
+  parameter int unsigned LocalWeight = RgCtrlLocalWeight,
+  /// Entries of the response cut (latency 1 cycle, independent of the depth)
+  parameter int unsigned RspCutDepth = 4,
+  /// Dependent parameter, do not override: window word index width
+  parameter int unsigned WinOfstW    = (WinWidth > $bits(narrow_data_t)) ?
+                                       $clog2(WinWidth / $bits(narrow_data_t)) : 1
 ) (
   input  logic                                         clk_i,
   input  logic                                         rst_ni,
@@ -431,7 +442,7 @@ module cachepool_rg_ctrl_port
   input  logic                [RotWidth-1:0]           rot_bits_i,
   /// Private controllers of the tile (checks only)
   input  logic                [L1PrivPartWidth-1:0]    num_private_i,
-  /// Flush in progress: responses to other groups are held back, as on the interco path
+  /// Flush in progress
   input  logic                                         l1d_busy_i,
   /// Wide inter-group port
   input  noc_group_req_chan_t                          rg_req_i,
@@ -447,63 +458,149 @@ module cachepool_rg_ctrl_port
   /// Controller side: port j of the controller (in front of the flush gate)
   output tcdm_req_t           [NrTCDMPortsPerCore-1:0] ctrl_req_o,
   input  tcdm_rsp_t           [NrTCDMPortsPerCore-1:0] ctrl_rsp_i,
-  output logic                [NrTCDMPortsPerCore-1:0] ctrl_rsp_ready_o
+  output logic                [NrTCDMPortsPerCore-1:0] ctrl_rsp_ready_o,
+  /// Controller side: remote port (vector flits)
+  output logic                                         rmt_req_valid_o,
+  input  logic                                         rmt_req_ready_i,
+  output narrow_addr_t                                 rmt_req_addr_o,
+  output logic                                         rmt_req_write_o,
+  output logic                [WinWidth-1:0]           rmt_req_wdata_o,
+  output logic                [WinWidth/8-1:0]         rmt_req_wmask_o,
+  output logic                [CoalPorts-1:0]          rmt_req_hitmap_o,
+  output logic                [CoalPorts-1:0][WinOfstW-1:0] rmt_req_ofsts_o,
+  output tcdm_user_t          [CoalPorts-1:0]          rmt_req_infos_o,
+  input  logic                                         rmt_rsp_valid_i,
+  output logic                                         rmt_rsp_ready_o,
+  input  logic                                         rmt_rsp_write_i,
+  input  logic                [WinWidth-1:0]           rmt_rsp_data_i,
+  input  logic                [CoalPorts-1:0]          rmt_rsp_hitmap_i,
+  input  logic                [CoalPorts-1:0][WinOfstW-1:0] rmt_rsp_ofsts_i,
+  input  tcdm_user_t          [CoalPorts-1:0]          rmt_rsp_infos_i
 );
 
   localparam int unsigned NumPorts = NrTCDMPortsPerCore;
   localparam int unsigned NumLanes = NrSpatzVectorPorts;
   localparam int unsigned DataW    = $bits(narrow_data_t);
   localparam int unsigned ByteW    = DataW / 8;
+  localparam int unsigned WinBytes = WinWidth / 8;
   localparam int unsigned PortIdxW = (NumPorts > 1) ? $clog2(NumPorts) : 1;
   localparam int unsigned WinsW    = (LocalWeight > 1) ? $clog2(LocalWeight) : 1;
 
   typedef logic [NumPorts-1:0] port_mask_t;
+  typedef logic [NumLanes-1:0] lane_mask_t;
   typedef logic [PortIdxW-1:0] port_idx_t;
+  typedef logic [WinOfstW-1:0] win_ofst_t;
 
   // =========================================================================
-  // Requests
+  // Request cut: the flit and its rotated address (rotation in front of the register)
   // =========================================================================
+  typedef struct packed {
+    noc_group_req_chan_t flit;
+    narrow_addr_t        rot_addr;
+  } cut_t;
+
+  cut_t                cut_in, cut;
   noc_group_req_chan_t flit;
   logic                flit_valid, flit_ready;
 
+  assign cut_in.flit     = rg_req_i;
+  assign cut_in.rot_addr = rg_addr_rotate(rg_req_i.addr, int'(ofst_i), int'(rot_bits_i));
+
   // Cut at the tile boundary.
   spill_register #(
-    .T      ( noc_group_req_chan_t ),
-    .Bypass ( 1'b0                 )
+    .T      ( cut_t ),
+    .Bypass ( 1'b0  )
   ) i_req_cut (
     .clk_i,
     .rst_ni,
     .valid_i ( rg_req_valid_i ),
     .ready_o ( rg_req_ready_o ),
-    .data_i  ( rg_req_i       ),
+    .data_i  ( cut_in         ),
     .valid_o ( flit_valid     ),
     .ready_i ( flit_ready     ),
-    .data_o  ( flit           )
+    .data_o  ( cut            )
   );
 
-  logic         is_burst;
+  assign flit = cut.flit;
+
+  logic is_burst, is_vec;
+  assign is_burst = rg_is_burst(flit.user.burst_mask);
+  assign is_vec   = is_burst || (int'(flit.user.port_id) < NumLanes);
+
+  // =========================================================================
+  // Vector flits: remote port of the controller
+  // =========================================================================
+  lane_mask_t   vmask;
+  win_ofst_t    win_word;
+  narrow_addr_t win_base;
+  logic         rmt_lock_q, rmt_fire;
+
+  // Lanes of the flit: a burst its mask, a single vector lane its port.
+  assign vmask    = is_burst ? lane_mask_t'(flit.user.burst_mask)
+                             : (lane_mask_t'(1) << flit.user.port_id);
+  // Window word of the flit address (a burst: of lane 0; burst bases are block aligned and the
+  // bank offset lies above the block, so the rotation leaves lane k at word win_word + k).
+  assign win_word = cut.rot_addr[$clog2(ByteW) +: WinOfstW];
+  assign win_base = cut.rot_addr & ~narrow_addr_t'(WinBytes - 1);
+
+  always_comb begin : proc_rmt_req
+    automatic logic      first_found = 1'b0;
+    automatic win_ofst_t first_ofst  = '0;
+    rmt_req_wdata_o  = '0;
+    rmt_req_wmask_o  = '0;
+    rmt_req_hitmap_o = '0;
+    rmt_req_ofsts_o  = '0;
+    rmt_req_infos_o  = '0;
+    for (int unsigned k = 0; k < NumLanes; k++) begin
+      if (vmask[k]) begin
+        automatic win_ofst_t w = is_burst ? win_ofst_t'(win_word + k) : win_word;
+        automatic int unsigned src = is_burst ? k : 0;
+        if (!first_found) begin
+          first_found = 1'b1;
+          first_ofst  = w;
+        end
+        rmt_req_hitmap_o[k]              = 1'b1;
+        rmt_req_ofsts_o[k]               = w;
+        rmt_req_wdata_o[w*DataW +: DataW] = flit.data[src*DataW +: DataW];
+        if (flit.write) rmt_req_wmask_o[w*ByteW +: ByteW] = flit.strb[src*ByteW +: ByteW];
+        rmt_req_infos_o[k].core_id = flit.user.core_id;
+        rmt_req_infos_o[k].tile_id = flit.user.tile_id;
+        rmt_req_infos_o[k].is_fpu  = flit.user.is_fpu;
+        rmt_req_infos_o[k].req_id  = (is_burst && k > 0) ?
+                                     flit.user.burst_req_id[(k > 0) ? k - 1 : 0] : flit.user.req_id;
+      end
+    end
+    // Coalescer convention: window base | word of the first hit lane
+    rmt_req_addr_o = win_base | (narrow_addr_t'(first_ofst) << $clog2(ByteW));
+  end
+
+  assign rmt_req_write_o = flit.write;
+  // Start only outside a flush; once presented, hold until accepted (no retraction).
+  assign rmt_req_valid_o = flit_valid && is_vec && (rmt_lock_q || !l1d_busy_i);
+  assign rmt_fire        = rmt_req_valid_o && rmt_req_ready_i;
+
+  `FF(rmt_lock_q, rmt_req_valid_o && !rmt_req_ready_i, 1'b0, clk_i, rst_ni)
+
+  // =========================================================================
+  // Scalar flits: controller port user.port_id (interco form, AMO unit behind)
+  // =========================================================================
   port_mask_t   want, pend, done_q, done_d;
   port_mask_t   local_valid, use_remote, fire_remote, fire_local;
-  narrow_addr_t rot_addr;
-  logic         conflict, remote_go, flit_done;
+  logic         s_valid, conflict, remote_go, flit_done;
   logic         lock_q, lock_d, prio_q, prio_d;
   logic [WinsW-1:0] wins_q, wins_d;
 
-  assign is_burst = rg_is_burst(flit.user.burst_mask);
-  assign want     = is_burst ? port_mask_t'(flit.user.burst_mask)
-                             : (port_mask_t'(1) << flit.user.port_id);
-  // Lanes of the current flit still to be accepted by the controller.
-  assign pend     = flit_valid ? (want & ~done_q) : '0;
-  // A burst base is block aligned and the bank offset lies above the block (merge_en_i of the
-  // packer), so the rotation leaves the lane offset bits alone: lane k = rotated base + 4k.
-  assign rot_addr = rg_addr_rotate(flit.addr, int'(ofst_i), int'(rot_bits_i));
+  assign s_valid = flit_valid && !is_vec;
+  assign want    = port_mask_t'(1) << flit.user.port_id;
+  // The scalar port of the current flit, until it is accepted.
+  assign pend    = s_valid ? (want & ~done_q) : '0;
 
   for (genvar j = 0; j < NumPorts; j++) begin : gen_req_port
     tcdm_req_chan_t lane_req;
 
     always_comb begin
       lane_req              = '0;
-      lane_req.addr         = rot_addr;
+      lane_req.addr         = cut.rot_addr;
       lane_req.write        = flit.write;
       lane_req.amo          = flit.amo;
       lane_req.data         = flit.data[DataW-1:0];
@@ -512,13 +609,6 @@ module cachepool_rg_ctrl_port
       lane_req.user.tile_id = flit.user.tile_id;
       lane_req.user.req_id  = flit.user.req_id;
       lane_req.user.is_fpu  = flit.user.is_fpu;
-      if (j < NumLanes && is_burst) begin
-        lane_req.addr = rot_addr | narrow_addr_t'(j * ByteW);
-        lane_req.amo  = reqrsp_pkg::AMONone;
-        lane_req.data = flit.data[((j < NumLanes) ? j : 0)*DataW +: DataW];
-        lane_req.strb = flit.strb[((j < NumLanes) ? j : 0)*ByteW +: ByteW];
-        if (j > 0) lane_req.user.req_id = flit.user.burst_req_id[(j > 0 && j < NumLanes) ? j - 1 : 0];
-      end
     end
 
     assign local_valid[j]        = xbar_req_i[j].q_valid;
@@ -529,13 +619,14 @@ module cachepool_rg_ctrl_port
     assign fire_local[j]         = xbar_req_i[j].q_valid && !use_remote[j] && ctrl_rsp_i[j].q_ready;
   end
 
-  // The interco wants a port of the flit.
+  // The interco wants the port of the flit.
   assign conflict   = |(local_valid & pend);
   // The flit goes if it already started (locked), has priority, or does not disturb the interco.
-  assign remote_go  = flit_valid && (lock_q || prio_q || !conflict);
+  assign remote_go  = s_valid && (lock_q || prio_q || !conflict);
   assign use_remote = remote_go ? pend : '0;
   assign flit_done  = remote_go && ((pend & ~fire_remote) == '0);
-  assign flit_ready = flit_done;
+
+  assign flit_ready = is_vec ? rmt_fire : flit_done;
 
   always_comb begin
     done_d = flit_done ? '0 : (done_q | fire_remote);
@@ -565,93 +656,109 @@ module cachepool_rg_ctrl_port
   // =========================================================================
   // Responses
   // =========================================================================
-  port_mask_t rsp_foreign, rsp_valid, sel, pack_take;
-  port_idx_t  rr_q, rr_d, anchor;
+  // Vector: the remote port's window response -> one wide flit.
+  noc_group_rsp_chan_t vec_rsp;
+  logic                vec_valid;
+
+  always_comb begin : proc_vec_rsp
+    automatic logic first_found = 1'b0;
+    vec_rsp       = '0;
+    vec_rsp.write = rmt_rsp_write_i;
+    for (int unsigned k = 0; k < NumLanes; k++) begin
+      if (rmt_rsp_hitmap_i[k]) begin
+        if (!first_found) begin
+          first_found          = 1'b1;
+          vec_rsp.user.core_id = rmt_rsp_infos_i[k].core_id;
+          vec_rsp.user.tile_id = rmt_rsp_infos_i[k].tile_id;
+          vec_rsp.user.is_fpu  = rmt_rsp_infos_i[k].is_fpu;
+        end
+        vec_rsp.data[k*DataW +: DataW] = rmt_rsp_data_i[rmt_rsp_ofsts_i[k]*DataW +: DataW];
+        if (k == 0) vec_rsp.user.req_id = rmt_rsp_infos_i[k].req_id;
+        else        vec_rsp.user.burst_req_id[(k > 0) ? k - 1 : 0] = rmt_rsp_infos_i[k].req_id;
+      end
+    end
+    vec_rsp.user.burst_mask = rg_burst_mask_t'(rmt_rsp_hitmap_i[NumLanes-1:0]);
+  end
+
+  assign vec_valid = rmt_rsp_valid_i && !l1d_busy_i;
+
+  // Scalar: responses to another group on a scalar port, round robin among the scalar ports.
+  port_mask_t rsp_foreign, s_rsp_valid;
+  port_idx_t  s_rr_q, s_rr_d, s_anchor;
 
   for (genvar j = 0; j < NumPorts; j++) begin : gen_rsp_port
-    assign rsp_foreign[j]        = rg_foreign_group(ctrl_rsp_i[j].p.user.tile_id, tile_id_i);
+    if (j < NumLanes) begin : gen_vec_port
+      // Vector ports only carry local responses now.
+      assign rsp_foreign[j] = 1'b0;
+    end else begin : gen_scalar_port
+      assign rsp_foreign[j] = rg_foreign_group(ctrl_rsp_i[j].p.user.tile_id, tile_id_i);
+    end
     assign xbar_rsp_o[j].p       = ctrl_rsp_i[j].p;
     assign xbar_rsp_o[j].p_valid = ctrl_rsp_i[j].p_valid && !rsp_foreign[j];
-    assign ctrl_rsp_ready_o[j]   = rsp_foreign[j] ? pack_take[j] : xbar_rsp_ready_i[j];
-    assign rsp_valid[j]          = ctrl_rsp_i[j].p_valid && rsp_foreign[j] && !l1d_busy_i;
+    assign s_rsp_valid[j]        = ctrl_rsp_i[j].p_valid && rsp_foreign[j] && !l1d_busy_i;
   end
 
-  // Anchor: first valid foreign response at or after the round-robin pointer.
   always_comb begin
-    anchor = '0;
+    s_anchor = '0;
     for (int unsigned i = NumPorts; i > 0; i--) begin
-      automatic port_idx_t idx = port_idx_t'((int'(rr_q) + i - 1) % NumPorts);
-      if (rsp_valid[idx]) anchor = idx;
+      automatic port_idx_t idx = port_idx_t'((int'(s_rr_q) + i - 1) % NumPorts);
+      if (s_rsp_valid[idx]) s_anchor = idx;
     end
   end
 
-  tcdm_rsp_chan_t      arsp;
+  noc_group_rsp_chan_t s_rsp;
+  always_comb begin
+    s_rsp                 = '0;
+    s_rsp.write           = ctrl_rsp_i[s_anchor].p.write;
+    s_rsp.user.core_id    = ctrl_rsp_i[s_anchor].p.user.core_id;
+    s_rsp.user.tile_id    = ctrl_rsp_i[s_anchor].p.user.tile_id;
+    s_rsp.user.is_fpu     = ctrl_rsp_i[s_anchor].p.user.is_fpu;
+    s_rsp.user.req_id     = ctrl_rsp_i[s_anchor].p.user.req_id;
+    s_rsp.user.port_id    = portid_t'(s_anchor);
+    s_rsp.data[DataW-1:0] = ctrl_rsp_i[s_anchor].p.data;
+  end
+
+  // Vector vs. scalar: alternate when both are waiting.
   noc_group_rsp_chan_t pack;
-  logic                pack_valid, pack_ready;
+  logic                pack_valid, pack_ready, s_valid_any, take_vec, take_s, last_vec_q;
 
-  assign arsp = ctrl_rsp_i[anchor].p;
+  assign s_valid_any = |s_rsp_valid;
+  assign take_vec    = vec_valid && (!s_valid_any || !last_vec_q);
+  assign pack        = take_vec ? vec_rsp : s_rsp;
+  assign pack_valid  = vec_valid || s_valid_any;
+  assign take_s      = pack_valid && pack_ready && !take_vec;
 
-  // Lanes fused with the anchor: vector ports answering the same requester.
-  always_comb begin
-    sel = '0;
-    if (int'(anchor) < NumLanes) begin
-      for (int unsigned k = 0; k < NumLanes; k++) begin
-        sel[k] = rsp_valid[k]
-              && (ctrl_rsp_i[k].p.user.tile_id == arsp.user.tile_id)
-              && (ctrl_rsp_i[k].p.user.core_id == arsp.user.core_id)
-              && (ctrl_rsp_i[k].p.user.is_fpu  == arsp.user.is_fpu)
-              && (ctrl_rsp_i[k].p.write        == arsp.write);
-      end
-    end else begin
-      sel[anchor] = rsp_valid[anchor];
-    end
+  assign rmt_rsp_ready_o = take_vec && pack_ready;
+  for (genvar j = 0; j < NumPorts; j++) begin : gen_rsp_ready
+    assign ctrl_rsp_ready_o[j] = rsp_foreign[j] ? (take_s && (s_anchor == port_idx_t'(j)))
+                                                : xbar_rsp_ready_i[j];
   end
 
   always_comb begin
-    pack              = '0;
-    pack.write        = arsp.write;
-    pack.user.core_id = arsp.user.core_id;
-    pack.user.tile_id = arsp.user.tile_id;
-    pack.user.is_fpu  = arsp.user.is_fpu;
-    if (int'(anchor) < NumLanes) begin
-      pack.user.burst_mask = rg_burst_mask_t'(sel[NumLanes-1:0]);
-      pack.user.req_id     = sel[0] ? ctrl_rsp_i[0].p.user.req_id : '0;
-      for (int unsigned k = 0; k < NumLanes; k++) begin
-        if (sel[k]) begin
-          pack.data[k*DataW +: DataW] = ctrl_rsp_i[k].p.data;
-          if (k > 0) pack.user.burst_req_id[(k > 0) ? k - 1 : 0] = ctrl_rsp_i[k].p.user.req_id;
-        end
-      end
-    end else begin
-      pack.user.port_id     = portid_t'(anchor);
-      pack.user.req_id      = arsp.user.req_id;
-      pack.data[DataW-1:0]  = arsp.data;
-    end
+    s_rr_d = s_rr_q;
+    if (take_s) s_rr_d = port_idx_t'((int'(s_anchor) + 1) % NumPorts);
   end
 
-  assign pack_valid = |rsp_valid;
-  assign pack_take  = sel & {NumPorts{pack_valid && pack_ready}};
+  `FF(s_rr_q,     s_rr_d, '0, clk_i, rst_ni)
+  `FF(last_vec_q, (pack_valid && pack_ready) ? take_vec : last_vec_q, 1'b0, clk_i, rst_ni)
 
-  always_comb begin
-    rr_d = rr_q;
-    if (pack_valid && pack_ready) rr_d = port_idx_t'((int'(anchor) + 1) % NumPorts);
-  end
-
-  `FF(rr_q, rr_d, '0, clk_i, rst_ni)
-
-  // Cut at the tile boundary.
-  spill_register #(
-    .T      ( noc_group_rsp_chan_t ),
-    .Bypass ( 1'b0                 )
+  // Cut at the tile boundary: a FIFO instead of a spill register (same 1 cycle latency), so the
+  // controller's single response output is not stopped as soon as the response NoC backs up.
+  stream_fifo_optimal_wrap #(
+    .Depth  ( RspCutDepth          ),
+    .type_t ( noc_group_rsp_chan_t )
   ) i_rsp_cut (
     .clk_i,
     .rst_ni,
-    .valid_i ( pack_valid     ),
-    .ready_o ( pack_ready     ),
-    .data_i  ( pack           ),
-    .valid_o ( rg_rsp_valid_o ),
-    .ready_i ( rg_rsp_ready_i ),
-    .data_o  ( rg_rsp_o       )
+    .flush_i    ( 1'b0           ),
+    .testmode_i ( 1'b0           ),
+    .usage_o    (                ),
+    .data_i     ( pack           ),
+    .valid_i    ( pack_valid     ),
+    .ready_o    ( pack_ready     ),
+    .data_o     ( rg_rsp_o       ),
+    .valid_o    ( rg_rsp_valid_o ),
+    .ready_i    ( rg_rsp_ready_i )
   );
 
   // =========================================================================
@@ -668,18 +775,30 @@ module cachepool_rg_ctrl_port
                                   && (int'(ofst_i) >= RgBurstAlignBits)
                                   && (flit.amo == reqrsp_pkg::AMONone),
           clk_i, !rst_ni, "cachepool_rg_ctrl_port: illegal burst (alignment, bank offset or AMO)")
+  `ASSERT(RgCtrlBurstInWindow,
+          flit_valid && is_burst |-> (int'(win_word) + NumLanes <= WinWidth / DataW),
+          clk_i, !rst_ni, "cachepool_rg_ctrl_port: burst crosses the coalescer window")
+  `ASSERT(RgCtrlVecNoAmo, flit_valid && is_vec |-> (flit.amo == reqrsp_pkg::AMONone),
+          clk_i, !rst_ni, "cachepool_rg_ctrl_port: AMO on a vector lane")
   `ASSERT(RgCtrlSinglePort, flit_valid && !is_burst |-> (int'(flit.user.port_id) < NumPorts),
           clk_i, !rst_ni, "cachepool_rg_ctrl_port: single for a port that does not exist")
-  `ASSERT(RgCtrlNoRetract, lock_q |-> flit_valid, clk_i, !rst_ni,
-          "cachepool_rg_ctrl_port: started flit disappeared")
+  `ASSERT(RgCtrlNoRetract, lock_q |-> s_valid, clk_i, !rst_ni,
+          "cachepool_rg_ctrl_port: started scalar flit disappeared")
+  `ASSERT(RgCtrlRmtNoRetract, rmt_lock_q |-> rmt_req_valid_o, clk_i, !rst_ni,
+          "cachepool_rg_ctrl_port: presented vector flit disappeared")
+  `ASSERT(RgCtrlRmtRsp,
+          rmt_rsp_valid_i |-> (rmt_rsp_hitmap_i[NumLanes-1:0] != '0)
+                           && ((rmt_rsp_hitmap_i >> NumLanes) == '0)
+                           && rg_foreign_group(vec_rsp.user.tile_id, tile_id_i),
+          clk_i, !rst_ni, "cachepool_rg_ctrl_port: remote port response without a remote vector lane")
 
   // =========================================================================
   // Debug statistics (simulation only, NOC_DEBUG_COUNTERS != 0), printed by cachepool_tile
   // =========================================================================
-  //   stat_req_flits / stat_req_lanes : accepted request flits / controller accesses they made
-  //   stat_req_wait                   : cycles a flit waited for the interco (lost a conflict)
-  //   stat_rsp_lanes[k-1]             : response flits that carried k vector lanes
-  //   stat_rsp_scalar                 : scalar (single) response flits
+  //   stat_req_flits / stat_req_lanes : accepted request flits / lanes they carried
+  //   stat_req_wait                   : cycles a scalar flit waited for the interco
+  //   stat_rsp_lanes[k-1]             : vector response flits that carried k lanes
+  //   stat_rsp_scalar                 : scalar response flits
   //   stat_rsp_stall                  : cycles a response flit waited for the NoC
 `ifndef TARGET_SYNTHESIS
 `ifdef NOC_DEBUG_COUNTERS
@@ -697,14 +816,15 @@ module cachepool_rg_ctrl_port
         stat_rsp_scalar <= '0;
         stat_rsp_stall  <= '0;
       end else begin
-        if (flit_done) begin
+        if (flit_valid && flit_ready) begin
           stat_req_flits <= stat_req_flits + 64'd1;
-          stat_req_lanes <= stat_req_lanes + 64'($countones(want));
+          stat_req_lanes <= stat_req_lanes + (is_vec ? 64'($countones(vmask)) : 64'd1);
         end
-        if (flit_valid && !remote_go) stat_req_wait <= stat_req_wait + 64'd1;
+        if (s_valid && !remote_go) stat_req_wait <= stat_req_wait + 64'd1;
         if (pack_valid && pack_ready) begin
-          if (int'(anchor) < NumLanes)
-            stat_rsp_lanes[$countones(sel) - 1] <= stat_rsp_lanes[$countones(sel) - 1] + 64'd1;
+          if (take_vec)
+            stat_rsp_lanes[$countones(rmt_rsp_hitmap_i[NumLanes-1:0]) - 1] <=
+              stat_rsp_lanes[$countones(rmt_rsp_hitmap_i[NumLanes-1:0]) - 1] + 64'd1;
           else
             stat_rsp_scalar <= stat_rsp_scalar + 64'd1;
         end
@@ -1440,8 +1560,8 @@ module cachepool_group_noc_wrapper
         floo_router #(
           .NumRoutes       ( 5                    ),
           .NumVirtChannels ( 1                    ),
-          .InFifoDepth     ( 8                    ),
-          .OutFifoDepth    ( 8                    ),
+          .InFifoDepth     ( 2                    ),
+          .OutFifoDepth    ( 2                    ),
           .RouteAlgo       ( XYRouting            ),
           .IdWidth         ( $bits(group_xy_id_t) ),
           .id_t            ( group_xy_id_t        ),
@@ -1485,8 +1605,8 @@ module cachepool_group_noc_wrapper
         floo_router #(
           .NumRoutes       ( 5                    ),
           .NumVirtChannels ( 1                    ),
-          .InFifoDepth     ( 8                    ),
-          .OutFifoDepth    ( 8                    ),
+          .InFifoDepth     ( 2                    ),
+          .OutFifoDepth    ( 2                    ),
           .RouteAlgo       ( XYRouting            ),
           .IdWidth         ( $bits(group_xy_id_t) ),
           .id_t            ( group_xy_id_t        ),
