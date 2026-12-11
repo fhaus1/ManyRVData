@@ -30,6 +30,12 @@ add_spatz_test_threeParam(fmatmul-32b fmatmul-32b/main.c 128 128 128)
 add_spatz_test_threeParam(fmatmul-32b fmatmul-32b/main.c 1024 32 32)
 add_spatz_test_threeParam(fmatmul-32b fmatmul-32b/main.c 1024 64 64)
 
+# NoC-distributed twins (same data, skewed K/p/m walk order per core)
+add_spatz_test_threeParam(fmatmul-32b-skew fmatmul-32b/main_skew.c 64 64 64)
+add_spatz_test_threeParam(fmatmul-32b-skew fmatmul-32b/main_skew.c 128 128 128)
+add_spatz_test_threeParam(fmatmul-32b-skew fmatmul-32b/main_skew.c 1024 32 32)
+add_spatz_test_threeParam(fmatmul-32b-skew fmatmul-32b/main_skew.c 1024 64 64)
+
 add_spatz_test_twoParam(fft-32b fft-32b/main.c 256 4)
 add_spatz_test_twoParam(fft-32b fft-32b/main.c 1024 4)
 add_spatz_test_twoParam(fft-32b fft-32b/main.c 1024 16)

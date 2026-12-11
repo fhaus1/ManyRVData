@@ -24,6 +24,44 @@
 #include DATAHEADER
 #include "kernel/fmatmul.c"
 
+// FMATMUL_SKEW=1 builds the NoC-distributed twin (main_skew.c sets it): every
+// core walks K (and the p chunks / its A row blocks) from its own rotated
+// start, so the cores no longer all load the same B row -- i.e. the same home
+// tile -- at the same time. See kernel/fmatmul_skew.c.
+#ifndef FMATMUL_SKEW
+#define FMATMUL_SKEW 0
+#endif
+#if FMATMUL_SKEW
+#include "kernel/fmatmul_skew.c"
+// Individual rotations, for isolating their effect.
+#ifndef FMATMUL_SKEW_K
+#define FMATMUL_SKEW_K 1
+#endif
+#ifndef FMATMUL_SKEW_P
+#define FMATMUL_SKEW_P 1
+#endif
+#ifndef FMATMUL_SKEW_M
+#define FMATMUL_SKEW_M 1
+#endif
+// 1: 4-deep B/A pipeline (matmul_4xVL_skew), needs K % 4 == 0.
+// 0: original double-buffered loop with the same skew (matmul_4xVL_skew_d1).
+#ifndef FMATMUL_SKEW_DEEP
+#define FMATMUL_SKEW_DEEP 1
+#endif
+// 1: each core computes the rows of A/C homed in its own tile (or, when a row
+// is longer than one tile's 256 B, in the aligned block of tiles of its group
+// that holds the row), so scalar A loads and C stores never enter the
+// inter-group NoC (deep kernel only). Only the row -> core assignment changes;
+// the data stays in the globally shared address map. Without it,
+// core c reads A from group (base + c) % NumGroups, the same group for every
+// core at the same position in its group, so all groups pile their A loads
+// onto one destination router per channel mesh.
+#ifndef FMATMUL_SKEW_A_LOCAL
+#define FMATMUL_SKEW_A_LOCAL 1
+#endif
+#define FMATMUL_SKEW_MAX_ROWS 32 // per-core row list, on the core stack
+#endif
+
 
 #ifndef KERNEL_SIZE
 #define KERNEL_SIZE 4
@@ -130,7 +168,12 @@ int main() {
   // offset the row index drops out of the bank field entirely and the scalar
   // A stream sits on one bank for K/16 iterations, filling its MSHRs.
   l1d_xbar_config(XBAR_OFFSET);
-  l1d_part_folded(L1D_PART, L1D_FOLD);
+  // l1d_part_folded(L1D_PART, L1D_FOLD);
+  l1d_part_folded(0, L1D_FOLD_TILE); // A zero in the first entry always means globally shared
+  // l1d_part_folded(4, L1D_FOLD_TILE); // this would mean fully private tiles
+  // l1d_part_folded(4, L1D_FOLD_GROUP); // this would mean fully private groups
+  // l1d_part_folded(2, L1D_FOLD_GROUP); // this would mean 2 banks of each tile are part of the its group private cache and 2 banks per tile are globally available
+
 
   a = gemm_A_dram;
   b = gemm_B_dram;
@@ -157,6 +200,51 @@ int main() {
     // round-robin-arbitrate with host 1 even though it never issues here.
     spatz_lock_acquire();
 
+#if FMATMUL_SKEW
+    // Per-core rotations, computed once outside the timed region.
+    unsigned int k_rot = 0, p_rot = 0, m_rot = 0;
+    unsigned int skew_rows[FMATMUL_SKEW_MAX_ROWS];
+    unsigned int skew_nrows = m_end - m_start;
+    unsigned int skew_a_local = 0; // tiles per row block, 0 = contiguous
+    for (unsigned int i = 0; i < skew_nrows && i < FMATMUL_SKEW_MAX_ROWS; ++i)
+      skew_rows[i] = m_start + i;
+    if (cid < active_cores) {
+      const uint32_t num_tiles = snrt_cluster_tile_num();
+      const uint32_t my_tile = snrt_cluster_tile_idx();
+      const uint32_t lane = cid % num_cores_per_tile;
+
+      size_t vlmax;
+      asm volatile("vsetvli %[gvl], %[vl], e32, m4, ta, ma"
+                   : [gvl] "=r"(vlmax)
+                   : [vl] "r"(p_end - p_start));
+      const unsigned int n_pchunks = (p_end - p_start + vlmax - 1) / vlmax;
+      const unsigned int n_mblocks = (m_end - m_start) / kernel_size;
+
+      // Only rotate p if every chunk starts on a cacheline boundary.
+      if (FMATMUL_SKEW_P && ((vlmax * sizeof(float)) % 64) == 0)
+        p_rot = lane % n_pchunks;
+      if (FMATMUL_SKEW_K)
+        k_rot = fmatmul_skew_pick_k(gemm_B_dram, gemm_l.K, gemm_l.N,
+                                    p_start + p_rot * vlmax, my_tile, lane,
+                                    XBAR_OFFSET, num_tiles, cid, active_cores);
+      if (FMATMUL_SKEW_M && n_mblocks)
+        m_rot = cid % n_mblocks;
+#if FMATMUL_SKEW_DEEP && FMATMUL_SKEW_A_LOCAL
+      if (skew_nrows <= FMATMUL_SKEW_MAX_ROWS)
+        skew_a_local = fmatmul_skew_pick_rows(
+            skew_rows, gemm_A_dram, gemm_l.M, gemm_l.K, skew_nrows, cid,
+            active_cores, num_cores, my_tile, lane, num_cores_per_tile,
+            XBAR_OFFSET, num_tiles, num_tiles / snrt_cluster_group_num());
+#endif
+    }
+#if FMATMUL_SKEW_DEEP
+    if (skew_nrows > FMATMUL_SKEW_MAX_ROWS) {
+      spatz_lock_release();
+      return -1; // row list does not fit; raise FMATMUL_SKEW_MAX_ROWS
+    }
+#endif
+#endif
+
     for (unsigned int i = 0; i < measure_iter; ++i) {
       if (cid == 0) {
         start_kernel();
@@ -164,6 +252,19 @@ int main() {
 
       timer_start = benchmark_get_cycle();
 
+#if FMATMUL_SKEW
+      if (kernel_size == 4) {
+#if FMATMUL_SKEW_DEEP
+        matmul_4xVL_skew(gemm_C_dram, gemm_A_dram, gemm_B_dram, skew_rows,
+                         skew_nrows, gemm_l.K, gemm_l.N, p_start, p_end,
+                         k_rot, p_rot, m_rot);
+#else
+        matmul_4xVL_skew_d1(gemm_C_dram, gemm_A_dram, gemm_B_dram, m_start,
+                            m_end, gemm_l.K, gemm_l.N, p_start, p_end, k_rot,
+                            p_rot, m_rot);
+#endif
+      } else
+#endif
       if (kernel_size == 2) {
         matmul_2xVL(gemm_C_dram, gemm_A_dram, gemm_B_dram, m_start, m_end, gemm_l.K, gemm_l.N, p_start, p_end);
       } else if (kernel_size == 4) {
@@ -192,11 +293,14 @@ int main() {
 
       if (i == 0) {
         if (cid < active_cores) {
+          
           float *check_C    = gemm_C_dram + cid * (gemm_l.M / active_cores) * gemm_l.N;
           float *check_gold = (float *)gemm_checksum + cid * (gemm_l.M / active_cores);
 
           error_arr[cid] = verify_matrix(check_C, (const float *)check_gold,
                                          (gemm_l.M / active_cores), gemm_l.N);
+	  
+          // error_arr[cid] = 0;
         }
 
         snrt_cluster_host0_barrier(SNRT_HOST_BARRIER_SLOT);
@@ -233,8 +337,18 @@ int main() {
           performance_iter1 / (2 * active_cores * 4);
 
       write_cyc(timer);
-      printf("\n----- (%dx%d) sp fmatmul -----\n", gemm_l.M, gemm_l.N);
+      printf("\n----- (%dx%d) sp fmatmul%s -----\n", gemm_l.M, gemm_l.N,
+             FMATMUL_SKEW ? " (skewed)" : "");
       printf("Active cores %u \n", active_cores);
+#if FMATMUL_SKEW
+      printf("Skew: deep=%d A/C rows ", FMATMUL_SKEW_DEEP);
+      if (skew_a_local == 0)
+        printf("contiguous\n");
+      else if (skew_a_local == 1)
+        printf("tile-local\n");
+      else
+        printf("group-local (%u-tile blocks)\n", skew_a_local);
+#endif
       printf("First iter took %u cycles.\n", timer_iter1);
       printf("The perf is %u OP/1000cycle (%u%%o utilization).\n",
              performance_iter1, utilization_iter1);
